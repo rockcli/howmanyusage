@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Official API clients for Codex, Claude, and DeepSeek.
@@ -42,7 +43,8 @@ enum Providers {
 
     /// Placeholder for a throttled fetch: ok but no data, so the caller reuses its cache.
     private static func skipResult(_ id: String, _ name: String) -> ProviderResult {
-        ProviderResult(id: id, name: name, plan: nil, weekly: nil, fiveHour: nil, balance: nil, todayUsage: nil, error: nil)
+        ProviderResult(id: id, name: name, plan: nil, weekly: nil, fiveHour: nil,
+                       balance: nil, todayUsage: nil, error: nil, skipped: true)
     }
 
     // MARK: - HTTP
@@ -178,22 +180,13 @@ enum Providers {
                 "Authorization": "Bearer \(key)",
                 "Accept": "application/json",
             ])
-            var balance: Balance?
-            if let infos = balanceData["balance_infos"] as? [[String: Any]], let first = infos.first {
-                balance = Balance(
-                    currency: first["currency"] as? String ?? "CNY",
-                    total: number(first["total_balance"]) ?? 0,
-                    granted: number(first["granted_balance"]) ?? 0,
-                    toppedUp: number(first["topped_up_balance"]) ?? 0
-                )
-            }
             let base = ProviderResult(
                 id: "deepseek",
                 name: "DeepSeek",
                 plan: nil,
                 weekly: nil,
                 fiveHour: nil,
-                balance: balance,
+                balance: parseDeepSeekBalance(balanceData),
                 todayUsage: nil,
                 error: nil
             )
@@ -203,14 +196,34 @@ enum Providers {
         }
     }
 
+    static func parseDeepSeekBalance(_ data: [String: Any]) -> Balance? {
+        guard let infos = data["balance_infos"] as? [[String: Any]], let first = infos.first,
+              let total = number(first["total_balance"]) else { return nil }
+        return Balance(
+            currency: (first["currency"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "CNY",
+            total: total,
+            granted: number(first["granted_balance"]) ?? 0,
+            toppedUp: number(first["topped_up_balance"]) ?? 0
+        )
+    }
+
+    static func cstDayKey(for date: Date = Date()) -> String {
+        let style = Date.ISO8601FormatStyle(timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+        return date.formatted(style.year().month().day())
+    }
+
     /// Merge DeepSeek today's usage from local pi/dsh logs (when requested) and observed wallet balance drops.
-    static func enrichDeepSeekUsage(_ result: ProviderResult, includeLocalLogs: Bool) -> ProviderResult {
+    static func enrichDeepSeekUsage(
+        _ result: ProviderResult, includeLocalLogs: Bool, now: Date = Date()
+    ) -> ProviderResult {
         guard result.id == "deepseek", result.ok else { return result }
-        var today = includeLocalLogs ? PiUsage.todayDeepSeek() : (result.todayUsage ?? DailyUsage(
+        let dayKey = cstDayKey(for: now)
+        let priorUsage = result.todayUsage.flatMap { $0.dayKey == nil || $0.dayKey == dayKey ? $0 : nil }
+        var today = includeLocalLogs ? PiUsage.todayDeepSeek(now: now) : (priorUsage ?? DailyUsage(
             inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, currency: "CNY"
         ))
         if let balance = result.balance, balance.currency.uppercased() == "CNY",
-           let observed = PiUsage.todayCostFromBalance(current: balance.total) {
+           let observed = PiUsage.todayCostFromBalance(current: balance.total, now: now) {
             today = DailyUsage(
                 inputTokens: today.inputTokens,
                 outputTokens: today.outputTokens,
@@ -223,6 +236,7 @@ enum Providers {
                     : (observed.incomplete ? "observed; partial day or sampling gaps" : "observed balance drops")
             )
         }
+        today.dayKey = dayKey
         return ProviderResult(
             id: result.id,
             name: result.name,
@@ -230,9 +244,10 @@ enum Providers {
             weekly: result.weekly,
             fiveHour: result.fiveHour,
             balance: result.balance,
-            todayUsage: (includeLocalLogs || today.cost > 0 || today.totalTokens > 0) ? today : nil,
+            todayUsage: (includeLocalLogs || !today.isEmpty) ? today : nil,
             error: result.error,
-            stale: result.stale
+            stale: result.stale,
+            skipped: result.skipped
         )
     }
 
@@ -416,26 +431,61 @@ enum Providers {
 
     // MARK: - Google Colab (colab.research.google.com/tun/m/ccu-info)
 
-    private static let colabTokenLock = NSLock()
-    private static var cachedColabToken: (token: String, expiresAt: Date)?
+    typealias ColabRefreshTransport = (URLRequest) async throws -> (Data, URLResponse)
 
-    private static func getCachedColabToken() -> (token: String, expiresAt: Date)? {
+    private final class ColabRefreshRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // The POST body carries OAuth credentials and must stay at the validated endpoint.
+            completionHandler(nil)
+        }
+    }
+
+    static func makeColabRefreshSession(configuration: URLSessionConfiguration) -> URLSession {
+        URLSession(configuration: configuration, delegate: ColabRefreshRedirectDelegate(), delegateQueue: nil)
+    }
+
+    private static let colabRefreshSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        if let proxy = envProxy() {
+            config.connectionProxyDictionary = proxy
+        }
+        return makeColabRefreshSession(configuration: config)
+    }()
+
+    private static let colabTokenLock = NSLock()
+    private typealias ColabToken = (token: String, expiresAt: Date, fingerprint: String)
+    private static var cachedColabToken: ColabToken?
+
+    private static func getCachedColabToken() -> ColabToken? {
         colabTokenLock.lock()
         defer { colabTokenLock.unlock() }
         return cachedColabToken
     }
 
-    private static func setCachedColabToken(_ token: String, expiresAt: Date) {
+    private static func setCachedColabToken(_ token: ColabToken?) {
         colabTokenLock.lock()
         defer { colabTokenLock.unlock() }
-        cachedColabToken = (token, expiresAt)
+        cachedColabToken = token
     }
 
-    private static func validColabAccessToken(_ auth: Auth.ColabAuth, forceRefresh: Bool = false) async throws -> String {
+    static func clearColabTokenCacheForTesting() {
+        setCachedColabToken(nil)
+    }
+
+    static func validColabAccessToken(
+        _ auth: Auth.ColabAuth, forceRefresh: Bool = false,
+        transport: ColabRefreshTransport = { try await colabRefreshSession.data(for: $0) }
+    ) async throws -> String {
         let now = Date()
+        let identity = try JSONEncoder().encode([auth.clientID, auth.refreshToken, auth.accessToken])
+        let fingerprint = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
         if !forceRefresh {
-            let memToken = getCachedColabToken()
-            if let memToken, memToken.expiresAt > now.addingTimeInterval(60) {
+            if let memToken = getCachedColabToken(), memToken.fingerprint == fingerprint,
+               memToken.expiresAt > now.addingTimeInterval(60) {
                 return memToken.token
             }
             if let diskToken = auth.accessToken,
@@ -446,13 +496,13 @@ enum Providers {
         }
         guard let refreshToken = auth.refreshToken,
               let clientID = auth.clientID,
-              let clientSecret = auth.clientSecret,
-              let url = URL(string: auth.tokenURI) else {
+              let clientSecret = auth.clientSecret else {
             if let diskToken = auth.accessToken, !forceRefresh {
                 return diskToken
             }
             throw ProvidersError("Colab OAuth token expired and cannot be refreshed; run `colab usage`")
         }
+        let url = try Auth.validatedColabTokenURL(auth.tokenURI)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
@@ -466,7 +516,7 @@ enum Providers {
         ]
         request.httpBody = Data((components.percentEncodedQuery ?? "").utf8)
 
-        let (data, response) = try await apiSession.data(for: request)
+        let (data, response) = try await transport(request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let newToken = obj["access_token"] as? String, !newToken.isEmpty else {
@@ -475,7 +525,7 @@ enum Providers {
         }
         let expiresIn = number(obj["expires_in"]) ?? 3600
         let expiresAt = Date().addingTimeInterval(expiresIn)
-        setCachedColabToken(newToken, expiresAt: expiresAt)
+        setCachedColabToken((newToken, expiresAt, fingerprint))
         return newToken
     }
 
@@ -586,8 +636,9 @@ enum Providers {
         recordDeepSeekBalance: Bool = true,
         recordColabBalance: Bool = true
     ) -> (windows: [String: String], snapshot: UsageSnapshot) {
+        let fresh = report.filter { !$0.stale && !$0.skipped && $0.ok }
         var windows: [String: String] = [:]
-        for p in report {
+        for p in fresh {
             if let w = p.weekly, let reset = w.resetAt {
                 windows["\(p.id).weekly"] = String(reset.timeIntervalSince1970)
             }
@@ -595,7 +646,8 @@ enum Providers {
                 windows["\(p.id).fiveHour"] = String(reset.timeIntervalSince1970)
             }
         }
-        let r = { (id: String) in report.first { $0.id == id } }
+        let r = { (id: String) in fresh.first { $0.id == id } }
+        let deepSeekBalance = recordDeepSeekBalance ? r("deepseek")?.balance : nil
         let snap = UsageSnapshot(
             ts: Date(),
             codexWeekly: r("codex")?.weekly?.usedPercent,
@@ -610,9 +662,10 @@ enum Providers {
             antigravityWeeklyReset: r("antigravity")?.weekly?.resetAt.map { String($0.timeIntervalSince1970) },
             antigravity5h: r("antigravity")?.fiveHour?.usedPercent,
             antigravity5hReset: r("antigravity")?.fiveHour?.resetAt.map { String($0.timeIntervalSince1970) },
-            dsBalance: recordDeepSeekBalance && r("deepseek")?.stale != true ? r("deepseek")?.balance?.total : nil,
+            dsBalance: deepSeekBalance?.total,
+            dsBalanceCurrency: deepSeekBalance?.currency,
             dsTodayTokens: r("deepseek")?.todayUsage?.totalTokens,
-            colabBalance: recordColabBalance && r("colab")?.stale != true ? r("colab")?.balance?.total : nil
+            colabBalance: recordColabBalance ? r("colab")?.balance?.total : nil
         )
         return (windows, snap)
     }
@@ -621,64 +674,54 @@ enum Providers {
 
     /// Split Codex's two quota slots by their actual window duration.
     ///
-    /// The rollout log currently reports the 5h slot as `primary` and the 7d
-    /// slot as `secondary`; older API responses used the opposite ordering.
-    /// `window_minutes` is authoritative when present, with reset distance as
-    /// a compatibility fallback for responses that omit the duration.
+    /// The rollout log currently reports `window_minutes` (`300` / `10080`), while
+    /// `chatgpt.com/backend-api/wham/usage` reports `limit_window_seconds` (`18000` / `604800`).
+    /// Explicit duration fields (`limit_window_seconds` / `window_minutes`) are
+    /// authoritative when present, with reset distance as a compatibility fallback
+    /// only when duration metadata is absent.
     static func codexWindows(
         primary: [String: Any]?, secondary: [String: Any]?
     ) -> (weekly: RateWindow?, fiveHour: RateWindow?) {
-        let candidates = [primary, secondary].compactMap { $0 }
+        let candidates = [primary, secondary].compactMap { $0 }.map { dict in
+            (dict: dict, role: CodexWindowClassifier.classify(dict, parseReset: parseReset))
+        }
         var weekly: RateWindow?
         var fiveHour: RateWindow?
-        var unknown: [[String: Any]] = []
 
-        for dict in candidates {
-            switch codexWindowKind(dict) {
-            case "weekly":
+        for (dict, role) in candidates {
+            switch role {
+            case .explicitWeekly:
                 weekly = weekly ?? window(kind: "weekly", dict: dict)
-            case "fiveHour":
+            case .explicitFiveHour:
                 fiveHour = fiveHour ?? window(kind: "fiveHour", dict: dict)
             default:
-                unknown.append(dict)
+                break
+            }
+        }
+        for (dict, role) in candidates {
+            switch role {
+            case .inferredWeekly:
+                weekly = weekly ?? window(kind: "weekly", dict: dict)
+            case .inferredFiveHour:
+                fiveHour = fiveHour ?? window(kind: "fiveHour", dict: dict)
+            default:
+                break
             }
         }
 
-        // Legacy fallback: when neither slot carries enough metadata, retain
-        // the original primary=weekly, secondary=5h mapping.
         if weekly == nil && fiveHour == nil {
-            weekly = window(kind: "weekly", dict: primary)
-            fiveHour = window(kind: "fiveHour", dict: secondary)
-        } else {
-            // If exactly one slot was identifiable, use the remaining slot for
-            // the other role instead of silently dropping it.
-            if weekly == nil, let dict = unknown.first {
-                weekly = window(kind: "weekly", dict: dict)
+            if candidates.allSatisfy({ $0.role == .unknown }) {
+                weekly = window(kind: "weekly", dict: primary)
+                fiveHour = window(kind: "fiveHour", dict: secondary)
             }
-            if fiveHour == nil, let dict = unknown.first {
+        } else if let dict = candidates.first(where: { $0.role == .unknown })?.dict {
+            if weekly == nil {
+                weekly = window(kind: "weekly", dict: dict)
+            } else if fiveHour == nil {
                 fiveHour = window(kind: "fiveHour", dict: dict)
             }
         }
         return (weekly, fiveHour)
-    }
-
-    private static func codexWindowKind(_ dict: [String: Any]) -> String? {
-        if let minutes = integer(dict["window_minutes"] ?? dict["window_duration_minutes"]) {
-            switch minutes {
-            case 300: return "fiveHour"
-            case 10_080: return "weekly"
-            default: break
-            }
-        }
-
-        // Some older responses omit window_minutes but include a reset time.
-        // A reset within 12h is the short slot; a reset at least a day away is
-        // the weekly slot. Ambiguous values fall through to the legacy mapping.
-        if let remaining = parseReset(dict["reset_at"] ?? dict["resets_at"]).1 {
-            if remaining >= 0, remaining <= 12 * 3600 { return "fiveHour" }
-            if remaining >= 24 * 3600 { return "weekly" }
-        }
-        return nil
     }
 
     /// Parse a numeric API field that may be encoded as a number or a string.

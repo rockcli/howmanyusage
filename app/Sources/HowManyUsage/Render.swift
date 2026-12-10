@@ -23,11 +23,18 @@ enum Render {
         f.dateFormat = "EEE HH:mm"
         return f
     }()
+    private static let utc8ClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
     /// " (UTC+8 HH:mm)" to append after a local clock so Beijing time is readable at
     /// a glance. Empty when the machine itself runs UTC+8 — showing it twice is noise.
-    static func utc8Suffix(for date: Date) -> String {
-        guard TimeZone.current.secondsFromGMT(for: date) != 8 * 3600 else { return "" }
-        return " (UTC+8 \(resetClockFormatter.string(from: date)))"
+    static func utc8Suffix(for date: Date, localTimeZone: TimeZone = .current) -> String {
+        guard localTimeZone.secondsFromGMT(for: date) != 8 * 3600 else { return "" }
+        return " (UTC+8 \(utc8ClockFormatter.string(from: date)))"
     }
 
     /// Slightly desaturated red for quota bars / errors: systemRed is too bright.
@@ -218,11 +225,15 @@ enum Render {
 
     /// Plain-text report for --once mode.
     /// logStats: local-log scan results, for the plan value suffix on the headers.
-    static func textReport(_ report: [ProviderResult], logStats: TodayStats? = nil) -> String {
+    static func textReport(
+        _ report: [ProviderResult], logStats: TodayStats? = nil, now: Date = Date(),
+        history: [UsageSnapshot]? = nil,
+        codexServerUsage: () -> CodexServerUsage.Snapshot? = StateStore.loadCodexServerUsage
+    ) -> String {
         var out = ["AI usage overview"]
         let deltas = TodayStatsScanner.todayWeeklyDeltas()
-        let deepSeekWeekSpend = TodayStatsScanner.deepSeekWeekSpend()
-        let colabWeekSpend = TodayStatsScanner.colabWeekSpend()
+        let deepSeekWeekSpend = report.contains { $0.id == "deepseek" } ? TodayStatsScanner.deepSeekWeekSpend() : nil
+        let colabWeekSpend = report.contains { $0.id == "colab" } ? TodayStatsScanner.colabWeekSpend() : nil
         for p in report {
             out.append("")
             let displayPlan = p.id == "codex" ? CodexValue.displayPlanName(for: p.plan) : p.plan
@@ -230,32 +241,23 @@ enum Render {
             var header = "\(displayName)\(displayPlan.map { "(\($0))" } ?? "")"
             switch p.id {
             case "codex":
-                let serverUsage = StateStore.loadCodexServerUsage()
-                let windowStart = WeeklyWindow.start(id: p.id, resetAt: p.weekly?.resetAt)
-                let localUSD = logStats?.codexCost(in: windowStart) ?? 0
+                let samples = history ?? StateStore.history()
+                let windowStart = WeeklyWindow.start(id: p.id, resetAt: p.weekly?.resetAt, history: samples)
                 let usedPct = p.weekly?.usedPercent ?? logStats?.codexWindowPct
-                let raw = CodexServerUsage.codexExtrapolatedValue(
-                    serverUsage: serverUsage, windowStart: windowStart,
-                    usedPercent: usedPct, localUSD: localUSD
-                ).monthly
-                let estimate = (monthly: raw ?? 0, isPrior: false)
-                let localTokens = logStats?.codexTokens(in: windowStart) ?? 0
-                let cloudTokens = serverUsage?.daysInWindow(windowStart).reduce(0) { UsageNumbers.sum($0, $1.cloud.total) } ?? 0
-                let wkTokens = CodexValue.weeklyLimitText(tokensSoFar: Double(UsageNumbers.sum(localTokens, cloudTokens)), pctSoFar: usedPct ?? 0)
-                let tokenSuffix = wkTokens.map { " · \($0)" } ?? ""
-                if raw == nil {
-                    header += "  \(wkTokens ?? "estimating")"
-                } else if let planPrice = CodexValue.planPriceMonthly(for: p.plan), planPrice > 0 {
-                    header += String(format: "  %.0f×", estimate.monthly / planPrice) + tokenSuffix
-                } else if let wkTokens {
-                    header += "  \(wkTokens)"
-                }
+                let valuation = CodexServerUsage.codexHeaderValuation(
+                    serverUsage: codexServerUsage(), todayStats: logStats, windowStart: windowStart,
+                    usedPercent: usedPct, plan: p.plan, now: now, history: samples
+                )
+                if let suffix = valuation.suffix { header += "  \(suffix)" }
             case "claude":
-                let boundary = WeeklyWindow.start(id: "claude", resetAt: p.weekly?.resetAt)
-                let wkTokens = ClaudeValue.weeklyLimitText(stats: logStats, boundary: boundary, usedPercent: p.weekly?.usedPercent)
+                let samples = history ?? StateStore.history()
+                let boundary = WeeklyWindow.start(id: "claude", resetAt: p.weekly?.resetAt, history: samples)
+                let wkTokens = ClaudeValue.weeklyLimitText(
+                    stats: logStats, boundary: boundary, usedPercent: p.weekly?.usedPercent, history: samples
+                )
                 let tokenSuffix = wkTokens.map { " · \($0)" } ?? ""
                 if let monthly = ClaudeValue.monthlyValue(stats: logStats,
-                    boundary: boundary, usedPercent: p.weekly?.usedPercent),
+                    boundary: boundary, usedPercent: p.weekly?.usedPercent, history: samples),
                    let planPrice = ClaudeValue.planPriceMonthly(for: p.plan), planPrice > 0 {
                     header += String(format: "  %.0f×", monthly / planPrice) + tokenSuffix
                 } else { header += "  \(wkTokens ?? "—")" }

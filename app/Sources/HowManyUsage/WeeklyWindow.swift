@@ -29,6 +29,29 @@ enum WeeklyWindow {
         return startedAt >= boundary
     }
 
+    static func observedPercent(
+        id: String, windowStart: Date?, usedPercent: Double?, history: [UsageSnapshot]? = nil
+    ) -> Double? {
+        guard let usedPercent = UsageNumbers.percent(usedPercent) else { return nil }
+        let initial = initialPercent(id: id, windowStart: windowStart, history: history)
+        return max(0, usedPercent - (initial ?? 0))
+    }
+
+    static func initialPercent(id: String, windowStart: Date?, history: [UsageSnapshot]? = nil) -> Double? {
+        guard let windowStart, windowStart.timeIntervalSince1970.isFinite else { return nil }
+        let percent: KeyPath<UsageSnapshot, Double?>
+        switch id {
+        case "codex": percent = \.codexWeekly
+        case "claude": percent = \.claudeWeekly
+        case "antigravity": percent = \.antigravityWeekly
+        default: return nil
+        }
+        for sample in history ?? StateStore.history() where abs(sample.ts.timeIntervalSince(windowStart)) < 1 {
+            if let initial = UsageNumbers.percent(sample[keyPath: percent]) { return initial }
+        }
+        return nil
+    }
+
     static func start(id: String, resetAt: Date? = nil, history: [UsageSnapshot]? = nil) -> Date? {
         guard ["codex", "claude", "antigravity"].contains(id) else { return nil }
         let rows = (history ?? StateStore.history()).sorted { $0.ts < $1.ts }

@@ -125,7 +125,7 @@ final class DshSpeedScanner: @unchecked Sendable {
                   let modified = values.contentModificationDate, let size = values.fileSize else { continue }
             if cache[url.path]?.modified == modified && cache[url.path]?.size == size { continue }
             // Bound decompression work; changed files are reparsed, unchanged files cached.
-            guard size <= 8 * 1_048_576, let text = Zstd.decompress(url), text.utf8.count <= 32 * 1_048_576 else {
+            guard size <= 8 * 1_048_576, let text = Zstd.decompress(url, maxBytes: 32 * 1_048_576) else {
                 cache.removeValue(forKey: url.path)
                 continue
             }
@@ -139,10 +139,22 @@ final class DshSpeedScanner: @unchecked Sendable {
 }
 
 final class ModelSpeedScanner: @unchecked Sendable {
-    private let codex = CodexSpeedScanner()
-    private let dsh = DshSpeedScanner()
-    private let claude = ClaudeModelScanner()
-    private let antigravity = AntigravitySpeedScanner()
+    private let codex: CodexSpeedScanner
+    private let dsh: DshSpeedScanner
+    private let claude: ClaudeModelScanner
+    private let claudeSpeedRoot: URL
+    private let antigravity: AntigravitySpeedScanner
+    private let agySpeedURL: URL
+
+    init(codexHome: URL? = nil, dshRoot: URL? = nil, claudeRoot: URL? = nil,
+         claudeSpeedRoot: URL? = nil, agyRoot: URL? = nil) {
+        codex = CodexSpeedScanner(home: codexHome)
+        dsh = DshSpeedScanner(root: dshRoot)
+        claude = ClaudeModelScanner(root: claudeRoot)
+        self.claudeSpeedRoot = claudeSpeedRoot ?? ClaudeSpeed.defaultRoot
+        antigravity = AntigravitySpeedScanner(home: agyRoot)
+        agySpeedURL = agyRoot?.appendingPathComponent(".config/howmanyusage/agy-speed.json") ?? AntigravitySpeedFile.defaultURL
+    }
 
     func scan(now: Date = Date()) -> CodexSpeed.Snapshot {
         var snapshot = codex.scan(now: now)
@@ -150,11 +162,17 @@ final class ModelSpeedScanner: @unchecked Sendable {
         let claudeData = claude.scan(now: now)
         snapshot.observedModels = claudeData.models
         snapshot.samples += claudeData.samples
+        let claudeOutput = ClaudeSpeed.samples(root: claudeSpeedRoot, now: now)
+        snapshot.samples += claudeOutput
+        for sample in claudeOutput {
+            let date = sample.completedAt
+            snapshot.observedModels[sample.model] = max(snapshot.observedModels[sample.model] ?? date, date)
+        }
         let agyData = antigravity.scan(now: now)
         for (model, date) in agyData.models {
             snapshot.observedModels[model] = max(snapshot.observedModels[model] ?? date, date)
         }
-        let agyFileSamples = AntigravitySpeedFile.samples(now: now)
+        let agyFileSamples = AntigravitySpeedFile.samples(url: agySpeedURL, now: now)
         snapshot.samples += AntigravitySpeedFile.merge(transcriptSamples: agyData.samples, fileSamples: agyFileSamples)
         return snapshot
     }

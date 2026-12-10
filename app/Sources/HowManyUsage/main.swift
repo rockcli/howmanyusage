@@ -50,7 +50,9 @@ if CommandLine.arguments.contains("--claude-quota") {
         print("local rollout thread ids: \(localIDs.count)")
         let windowStart = WeeklyWindow.start(id: "codex")
         print("safe window start: \(windowStart.map { ISO8601DateFormatter().string(from: $0) } ?? "unknown")")
-        if let snapshot = await CodexServerUsage.fetch(days: 8, windowStart: windowStart) {
+        if let snapshot = await CodexServerUsage.fetch(
+            days: 8, windowStart: windowStart, preharvestedIDs: ids, preloadedLocalIDs: localIDs
+        ) {
             print("days: \(snapshot.days.count)  conversations: \(snapshot.conversations.count)")
             print("cloud quota pct: \(snapshot.cloudQuotaPct.map { String(format: "%.2f%%", $0) } ?? "nil")")
             print("local quota pct: \(snapshot.localQuotaPct.map { String(format: "%.2f%%", $0) } ?? "nil")")
@@ -75,9 +77,10 @@ if CommandLine.arguments.contains("--claude-quota") {
 } else if CommandLine.arguments.contains("--once") {
     Task.detached {
         let report = await Providers.fetchAll()
-        let inputs = Providers.stateInputs(report)
-        let dot = StateStore.updateWindows(inputs.windows)
-        StateStore.appendSnapshot(inputs.snapshot)
+        let inputs = AppDelegate.refreshStateInputs(report)
+        let dot = !inputs.providerCaches.isEmpty && StateStore.commitRefresh(
+            providerCaches: inputs.providerCaches, windows: inputs.windows, snapshot: inputs.snapshot, mergeWindows: true
+        )
         if dot { FileHandle.standardError.write(Data("reset-dot: true\n".utf8)) }
         if report.contains(where: { $0.id == "codex" }) {
             let windowStart = WeeklyWindow.start(id: "codex")
@@ -95,12 +98,11 @@ if CommandLine.arguments.contains("--claude-quota") {
     let outPath = CommandLine.arguments[idx + 1]
     Task { @MainActor in
         _ = NSApplication.shared
-        let cached = StateStore.loadProviderCache()
+        let cached = await StateStore.readInBackground { StateStore.loadProviderCache() }
         let fetched = await Providers.fetchAll()
         var shown: [ProviderResult] = []
         for p in fetched {
             if p.ok {
-                StateStore.saveProviderCache(p)
                 shown.append(p)
             } else if let c = cached[p.id] {
                 var stale = c
@@ -110,9 +112,14 @@ if CommandLine.arguments.contains("--claude-quota") {
                 shown.append(p)
             }
         }
-        let inputs = Providers.stateInputs(shown)
-        _ = StateStore.updateWindows(inputs.windows)
-        StateStore.appendSnapshot(inputs.snapshot)
+        let inputs = AppDelegate.refreshStateInputs(fetched)
+        if !inputs.providerCaches.isEmpty {
+            _ = await Task.detached(priority: .utility) {
+                StateStore.commitRefresh(
+                    providerCaches: inputs.providerCaches, windows: inputs.windows, snapshot: inputs.snapshot, mergeWindows: true
+                )
+            }.value
+        }
         if shown.contains(where: { $0.id == "codex" }) {
             let windowStart = WeeklyWindow.start(id: "codex")
             if let serverUsage = await CodexServerUsage.fetch(days: 8, windowStart: windowStart), !serverUsage.days.isEmpty {

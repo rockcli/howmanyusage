@@ -5,10 +5,10 @@ Scans the same sources the HowManyUsage app reads, over a whole window
 (default: 2026-01-01 CST, "this year") instead of just "today", and renders a
 self-contained HTML report. Methodology & per-source quirks: token-audit-notes.md.
 
-  1. Codex   ~/.codex/sessions/YYYY/MM/DD/*.jsonl      (token_count events)
-  2. Claude  ~/.claude/projects/**/*.jsonl             (assistant usage, dedup by requestId)
-  3. pi      ~/.pi/agent/sessions/*/*.jsonl            (deepseek, exact USD cost)
-  4. dsh     ~/.dsh/sessions/**/session.jsonl.zstd     (zstd JSONL, cost estimated)
+  1. Codex   ~/.codex/sessions/**/*.jsonl              (canonical and legacy usage)
+  2. Claude  ~/.claude/projects/**/*.jsonl             (assistant usage, request aliases)
+  3. pi      ~/.pi/agent/sessions/*/*.jsonl            (provider and recorded USD cost)
+  4. dsh     ~/.dsh/sessions/**/session*.jsonl.zstd    (zstd JSONL, cost estimated)
 
 Token columns are normalized across sources:
   in_uncached / cache_read / cache_write / out (output incl. reasoning; never
@@ -18,14 +18,16 @@ Token columns are normalized across sources:
 
 import argparse
 import glob
-import html
+import hashlib
 import json
 import os
+import re
 import subprocess
-import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 CST = timezone(timedelta(hours=8))
 UTC = timezone.utc
@@ -38,10 +40,13 @@ USD_TO_CNY = 7.2  # same rate the app displays with
 
 # $/token: (input_uncached, cached_input, output) — CodexValue.swift
 CODEX_PRICES = {
-    "gpt-5.6-sol": (5.0e-6, 0.5e-6, 30.0e-6),
+    "gpt-6.1-sol": (2.0e-6, 0.1e-6, 10.0e-6),
+    "gpt-6-astra": (10.0e-6, 1.0e-6, 50.0e-6),
+    "gpt-6-sol": (2.0e-6, 0.2e-6, 10.0e-6),
+    "gpt-6-luna": (0.1e-6, 0.01e-6, 0.5e-6),
+    "gpt-5.6-sol": (4.0e-6, 0.4e-6, 20.0e-6),
     "gpt-5.6-terra": (2.0e-6, 0.2e-6, 12.0e-6),
     "gpt-5.6-luna": (0.2e-6, 0.02e-6, 1.2e-6),
-    "codex-auto-review": (0.2e-6, 0.02e-6, 1.2e-6),
     "gpt-5.5": (5.0e-6, 0.5e-6, 30.0e-6),
     "gpt-5.4": (2.5e-6, 0.25e-6, 15.0e-6),
     "gpt-5.3-codex": (1.75e-6, 0.175e-6, 14.0e-6),
@@ -49,24 +54,23 @@ CODEX_PRICES = {
     "gpt-5.1-codex": (1.25e-6, 0.125e-6, 10.0e-6),
     "gpt-5-codex": (1.25e-6, 0.125e-6, 10.0e-6),
 }
-CODEX_FALLBACK = CODEX_PRICES["gpt-5-codex"]
+CODEX_FALLBACK = CODEX_PRICES["gpt-6.1-sol"]
 
 # $/token: (input, cache_read, cache_create_5m, cache_create_1h, output) — ClaudeValue.swift
 CLAUDE_PRICES = {
+    "claude-opus-5-5": (4.0e-6, 0.2e-6, 5.0e-6, 8.0e-6, 20.0e-6),
     "claude-opus-5": (5.0e-6, 0.5e-6, 6.25e-6, 10.0e-6, 25.0e-6),
     "claude-opus-4-8": (5.0e-6, 0.5e-6, 6.25e-6, 10.0e-6, 25.0e-6),
-    "claude-opus-4-7": (5.0e-6, 0.5e-6, 6.25e-6, 10.0e-6, 25.0e-6),
     "claude-opus-4-5": (5.0e-6, 0.5e-6, 6.25e-6, 10.0e-6, 25.0e-6),
     "claude-opus-4-1": (15.0e-6, 1.5e-6, 18.75e-6, 30.0e-6, 75.0e-6),
     "claude-opus-4": (15.0e-6, 1.5e-6, 18.75e-6, 30.0e-6, 75.0e-6),
-    "claude-sonnet-5": (3.0e-6, 0.3e-6, 3.75e-6, 6.0e-6, 15.0e-6),
+    "claude-sonnet-5-5": (2.0e-6, 0.1e-6, 2.5e-6, 4.0e-6, 10.0e-6),
     "claude-sonnet-4-6": (3.0e-6, 0.3e-6, 3.75e-6, 6.0e-6, 15.0e-6),
     "claude-sonnet-4-5": (3.0e-6, 0.3e-6, 3.75e-6, 6.0e-6, 15.0e-6),
     "claude-sonnet-4": (3.0e-6, 0.3e-6, 3.75e-6, 6.0e-6, 15.0e-6),
+    "claude-haiku-5-5": (0.1e-6, 0.01e-6, 0.125e-6, 0.2e-6, 0.5e-6),
     "claude-haiku-4-5": (1.0e-6, 0.1e-6, 1.25e-6, 2.0e-6, 5.0e-6),
-    "claude-haiku": (1.0e-6, 0.1e-6, 1.25e-6, 2.0e-6, 5.0e-6),
 }
-CLAUDE_FALLBACK = CLAUDE_PRICES["claude-sonnet-4-5"]
 
 # $/1M tokens: (input, output, cache_read) — PiUsage.swift (dsh estimate + router models)
 DEEPSEEK_PRICES = {
@@ -81,47 +85,19 @@ DEEPSEEK_FALLBACK = DEEPSEEK_PRICES["deepseek-v4-flash"]
 # coding-plan alias of the same model — priced identically (estimate).
 KIMI_PRICES = (3.0, 15.0, 0.30)
 
-DATE_SUFFIX_RE = None  # compiled lazily
-
-
-def _strip_codex_date(model):
-    import re
-    return re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
-
 
 def codex_price(model):
-    if not model:
-        return CODEX_FALLBACK
     if model in CODEX_PRICES:
         return CODEX_PRICES[model]
-    stripped = _strip_codex_date(model)
-    if stripped in CODEX_PRICES:
-        return CODEX_PRICES[stripped]
-    best, best_len = None, 0
-    for key, p in CODEX_PRICES.items():
-        if model.startswith(key) and len(key) > best_len:
-            best, best_len = p, len(key)
-    return best or CODEX_FALLBACK
+    key = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model or "")
+    return CODEX_PRICES.get(key, CODEX_FALLBACK)
 
 
-def _strip_claude_date(model):
-    import re
-    return re.sub(r"-\d{8}$", "", model)
-
-
-def claude_price(model):
-    if not model:
-        return CLAUDE_FALLBACK
-    if model in CLAUDE_PRICES:
-        return CLAUDE_PRICES[model]
-    stripped = _strip_claude_date(model)
-    if stripped in CLAUDE_PRICES:
-        return CLAUDE_PRICES[stripped]
-    best, best_len = None, 0
-    for key, p in CLAUDE_PRICES.items():
-        if model.startswith(key) and len(key) > best_len:
-            best, best_len = p, len(key)
-    return best or CLAUDE_FALLBACK
+def claude_price(model, input_tokens=0):
+    key = re.sub(r"-\d{8}$", "", model or "")
+    if key == "claude-haiku-5-5" and input_tokens > 100_000:
+        return (0.5e-6, 0.05e-6, 0.625e-6, 1.0e-6, 2.5e-6)
+    return CLAUDE_PRICES.get(key)
 
 
 def deepseek_price(model):
@@ -157,7 +133,6 @@ def new_cell():
 
 
 USAGE = defaultdict(new_cell)   # (day, provider, model) -> cell
-SEEN_REQUESTS = set()           # claude dedupe
 
 
 def add(ts, model, provider, in_uncached=0, cache_read=0, cache_write=0, out=0,
@@ -175,8 +150,9 @@ def add(ts, model, provider, in_uncached=0, cache_read=0, cache_write=0, out=0,
 
 def parse_iso(s):
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
+        ts = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return ts if ts.tzinfo is not None else None
+    except (AttributeError, ValueError):
         return None
 
 
@@ -192,7 +168,8 @@ def iter_lines(path, must_contain=None, binary=False):
 
 def json_obj(line):
     try:
-        return json.loads(line)
+        obj = json.loads(line)
+        return obj if isinstance(obj, dict) else None
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None
 
@@ -206,281 +183,381 @@ def within(ts, start, end):
 RETRY_EXCLUDED = {}  # day -> {"tok": int, "cost_usd": float, "sessions": int}
 
 
-def scan_codex(start, end):
-    """Scan codex rollout logs, dropping duplicate scheduler retries.
-
-    Sessions (rollout files) are grouped per CST day by (cwd, first user
-    prompt). When the same prompt was launched 2+ times (the orchestrator
-    restarting the same plan — verified wasted runs on e.g. 2026-08-09:
-    8 near-identical launches, each re-doing ~125 tasks), only the largest
-    session of the group counts; the duplicates go to RETRY_EXCLUDED and are
-    reported separately instead of polluting the headline numbers.
-    Groups below 5M total tokens are never touched (legitimate re-runs).
-    """
-    base = HOME / ".codex" / "sessions"
-    if not base.exists():
-        return 0
-    # A CST day maps to two UTC dirs; pad one extra day on each side.
-    d0 = (start.astimezone(UTC) - timedelta(days=1)).date()
-    d1 = (end.astimezone(UTC) + timedelta(days=1)).date()
-    files = 0
-    file_records = []  # {"cwd","fp","days": {day: {model: [unc, cache_read, out, cost_usd]}}}
-    d = d0
-    while d <= d1:
-        day_dir = base / f"{d.year:04d}" / f"{d.month:02d}" / f"{d.day:02d}"
-        d += timedelta(days=1)
-        for path in sorted(glob.glob(str(day_dir / "*.jsonl"))):
-            files += 1
-            model = None
-            pending = []  # token_count events seen before the file declares a model
-            cwd = None
-            fp = None
-            buckets = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0.0, 0]))
-            for line in iter_lines(path, must_contain=('"token_count"', '"turn_context"', '"user_message"')):
-                obj = json_obj(line)
-                if not obj:
-                    continue
-                ts = parse_iso(obj.get("timestamp") or "")
-                t = obj.get("type")
-                if t == "turn_context":
-                    p = obj.get("payload") or {}
-                    if p.get("cwd"):
-                        cwd = p["cwd"]
-                    if p.get("model"):
-                        if model is None and pending:
-                            # attribute pre-declaration events to the file's model
-                            for (pday, pin, pcached, pout) in pending:
-                                pi = codex_price(p["model"])
-                                b = buckets[pday][p["model"]]
-                                b[0] += max(0, pin - pcached)
-                                b[1] += pcached
-                                b[2] += pout
-                                b[3] += max(0, pin - pcached) * pi[0] + pcached * pi[1] + pout * pi[2]
-                                b[4] += 1
-                            pending = []
-                        model = p["model"]
-                    continue
-                if t != "event_msg" or ts is None:
-                    continue
-                p = obj.get("payload") or {}
-                pt = p.get("type")
-                if pt == "user_message" and isinstance(p.get("message"), str):
-                    if fp is None:
-                        fp = p["message"]
-                    continue
-                if pt != "token_count" or not within(ts, start, end):
-                    continue
-                info = p.get("info") or {}
-                last = info.get("last_token_usage")
-                if not last:
-                    continue
-                inp = last.get("input_tokens") or 0        # includes cached subset
-                cached = last.get("cached_input_tokens") or 0
-                out = last.get("output_tokens") or 0       # includes reasoning
-                day = ts.astimezone(CST).strftime("%Y-%m-%d")
-                if model is None:
-                    pending.append((day, inp, cached, out))
-                    continue
-                pi = codex_price(model)
-                b = buckets[day][model]
-                b[0] += max(0, inp - cached)
-                b[1] += cached
-                b[2] += out
-                b[3] += max(0, inp - cached) * pi[0] + cached * pi[1] + out * pi[2]
-                b[4] += 1
-            # file never declared a model (pure exec/SDK runs): gpt-5-codex fallback
-            for (day, pin, pcached, pout) in pending:
-                pi = CODEX_FALLBACK
-                b = buckets[day]["unknown"]
-                b[0] += max(0, pin - pcached)
-                b[1] += pcached
-                b[2] += pout
-                b[3] += max(0, pin - pcached) * pi[0] + pcached * pi[1] + pout * pi[2]
-                b[4] += 1
-            if buckets:
-                file_records.append({"cwd": cwd, "fp": fp, "days": dict(buckets)})
-
-    # group per (day, cwd, prompt) and drop scheduler retries (keep largest)
-    groups = defaultdict(list)  # (day, cwd, fp) -> [{"tok","cost","day","model","b":[...]}]
-    for rec in file_records:
-        for day, models in rec["days"].items():
-            for model, (unc, cr, out, cost, ev) in models.items():
-                tok = unc + cr + out
-                key = (day, rec["cwd"], (rec["fp"] or "")[:60] if rec["fp"] else None)
-                groups[key].append({"tok": tok, "cost": cost, "model": model, "ev": ev,
-                                    "b": [unc, cr, out, cost]})
-    for (day, _cwd, fp), entries in groups.items():
-        total = sum(e["tok"] for e in entries)
-        if fp is None or len(entries) < 2 or total <= 5_000_000:
-            for e in entries:
-                add(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=CST), e["model"],
-                    "Codex", in_uncached=e["b"][0], cache_read=e["b"][1],
-                    out=e["b"][2], cost_usd=e["b"][3], turns=e["ev"])
+def recent_files(paths, start):
+    cutoff = start.timestamp() if start is not None else None
+    for path in paths:
+        try:
+            if os.path.isfile(path) and (cutoff is None or os.path.getmtime(path) >= cutoff):
+                yield path
+        except OSError:
             continue
-        entries.sort(key=lambda e: -e["tok"])
-        keep, retries = entries[0], entries[1:]
-        ex = RETRY_EXCLUDED.setdefault(day, {"tok": 0, "cost_usd": 0.0, "sessions": 0})
-        for e in retries:
-            ex["tok"] += e["tok"]
-            ex["cost_usd"] += e["cost"]
-            ex["sessions"] += 1
-        add(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=CST), keep["model"],
-            "Codex", in_uncached=keep["b"][0], cache_read=keep["b"][1],
-            out=keep["b"][2], cost_usd=keep["b"][3], turns=keep["ev"])
+
+
+def codex_files(home, start):
+    return recent_files(sorted((home / ".codex" / "sessions").rglob("*.jsonl")), start)
+
+
+def log_integer(value):
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and -(2**63) <= value < 2**63 else None
+
+
+def token_count(value):
+    return max(0, log_integer(value) or 0)
+
+
+class CodexTurn(NamedTuple):
+    ts: datetime
+    model: Optional[str]
+    input: int
+    cached: int
+    output: int
+    pct: Optional[float]
+    response_id: Optional[str]
+
+    @property
+    def uncached(self):
+        return max(0, self.input - self.cached)
+
+    @property
+    def tokens(self):
+        return self.uncached + self.cached + self.output
+
+    @property
+    def cost(self):
+        inp, cached, out = codex_price(self.model)
+        return self.uncached * inp + self.cached * cached + self.output * out
+
+
+def unique_codex_turns(turns, response_ids):
+    for turn in turns:
+        if turn.response_id is not None:
+            if turn.response_id in response_ids:
+                continue
+            response_ids.add(turn.response_id)
+        yield turn
+
+
+def read_codex_session(path, start, end, legacy_response_ids=None):
+    """Read one rollout in log order, including pre-window context and dedupe state."""
+    model = cwd = prompt_ts = prompt = previous_total = None
+    canonical_since_legacy = False
+    file_response_ids = set()
+    turns = []
+    kinds = ('"session_meta"', '"turn_context"', '"user_message"', '"token_usage_record"', '"token_count"')
+    for line in iter_lines(path, must_contain=kinds):
+        obj = json_obj(line)
+        if not obj:
+            continue
+        ts = parse_iso(obj.get("timestamp"))
+        if ts is None or ts > end:
+            continue
+        kind = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if kind in ("session_meta", "turn_context"):
+            if not cwd and isinstance(payload.get("cwd"), str):
+                cwd = payload["cwd"]
+            if kind == "turn_context":
+                name = payload.get("model")
+                model = name if isinstance(name, str) else None
+            continue
+        event = payload.get("type")
+        if kind == "event_msg" and event == "user_message":
+            message = payload.get("message")
+            if isinstance(message, str) and (prompt_ts is None or ts < prompt_ts):
+                prompt_ts, prompt = ts, message
+            continue
+
+        response_id = pct = None
+        if kind == "token_usage_record":
+            response_id = payload.get("response_id")
+            usage = payload.get("usage")
+            if not isinstance(response_id, str) or not response_id or not isinstance(usage, dict):
+                continue
+            canonical_since_legacy = True
+            if response_id in file_response_ids:
+                continue
+            file_response_ids.add(response_id)
+        elif kind == "event_msg" and event == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict):
+                continue
+            total = info.get("total_token_usage")
+            duplicate = False
+            if isinstance(total, dict) and all(type(value) is int for value in total.values()):
+                duplicate = total == previous_total
+                previous_total = total
+            usage = info.get("last_token_usage")
+            if not isinstance(usage, dict):
+                continue
+            count = not canonical_since_legacy and not duplicate
+            canonical_since_legacy = False
+            if not count:
+                continue
+            limits = payload.get("rate_limits") or {}
+            for slot in ("primary", "secondary"):
+                limit = limits.get(slot) or {}
+                if limit.get("window_minutes") == 10080 and limit.get("used_percent") is not None:
+                    pct = limit["used_percent"]
+                    break
+        else:
+            continue
+        if start is not None and ts < start:
+            continue
+        turns.append(CodexTurn(ts, model, token_count(usage.get("input_tokens")),
+                               token_count(usage.get("cached_input_tokens")),
+                               token_count(usage.get("output_tokens")), pct, response_id))
+
+    retry_key = None
+    if prompt:
+        digest = hashlib.sha256(prompt.encode("utf-8", errors="surrogatepass")).digest()
+        retry_key = (prompt_ts.astimezone(CST).date(), cwd, digest)
+    # The standalone audit still passes a set to deduplicate without retry grouping.
+    if legacy_response_ids is not None:
+        turns = list(unique_codex_turns(turns, legacy_response_ids))
+    return retry_key, turns
+
+
+def scan_codex(start, end):
+    """Count one whole rollout per qualifying same-day scheduler retry group."""
+    groups = defaultdict(list)
+    files = 0
+    for path in codex_files(HOME, start):
+        try:
+            retry_key, turns = read_codex_session(path, start, end)
+        except OSError:
+            continue
+        files += 1
+        if not turns:
+            continue
+        total = sum(turn.tokens for turn in turns)
+        # Sessions without a prompt have no retry identity.
+        groups[retry_key if retry_key is not None else path].append((total, path, turns))
+
+    kept = []
+    for sessions in groups.values():
+        if len(sessions) > 1 and sum(total for total, _, _ in sessions) > 5_000_000:
+            sessions.sort(key=lambda session: (-session[0], session[1]))
+            kept.append(sessions[0])
+            for _, _, turns in sessions[1:]:
+                days = set()
+                for turn in turns:
+                    day = turn.ts.astimezone(CST).date().isoformat()
+                    ex = RETRY_EXCLUDED.setdefault(day, {"tok": 0, "cost_usd": 0.0, "sessions": 0})
+                    ex["tok"] += turn.tokens
+                    ex["cost_usd"] += turn.cost
+                    days.add(day)
+                for day in days:
+                    RETRY_EXCLUDED[day]["sessions"] += 1
+        else:
+            kept.extend(sessions)
+
+    global_response_ids = set()
+    for _, _, turns in sorted(kept, key=lambda session: session[1]):
+        for turn in unique_codex_turns(turns, global_response_ids):
+            add(turn.ts, turn.model or "unknown", "Codex", in_uncached=turn.uncached,
+                cache_read=turn.cached, out=turn.output, cost_usd=turn.cost)
     return files
 
 
 def scan_claude(start, end):
     base = HOME / ".claude" / "projects"
-    if not base.exists():
-        return 0
-    start_utc = start.astimezone(UTC)
+    parents = {}
+    best = {}
+    unidentified = []
     files = 0
-    for path in glob.glob(str(base / "**" / "*.jsonl"), recursive=True):
-        try:
-            if os.path.getmtime(path) < start_utc.timestamp():
-                continue  # file never written after the window started
-        except OSError:
-            continue
+
+    def root(alias):
+        while parents[alias] != alias:
+            parents[alias] = parents[parents[alias]]
+            alias = parents[alias]
+        return alias
+
+    for path in recent_files(sorted(base.rglob("*.jsonl")), start):
         files += 1
-        for line in iter_lines(path, must_contain=('"usage"',)):
-            if '"type":"assistant"' not in line and '"type": "assistant"' not in line:
-                continue
+        for line in iter_lines(path, must_contain=('"assistant"',)):
             obj = json_obj(line)
-            if not obj or obj.get("type") != "assistant":
+            if not obj or obj.get("type") != "assistant" or obj.get("isApiErrorMessage"):
                 continue
-            if obj.get("isApiErrorMessage"):
-                continue
-            ts = parse_iso(obj.get("timestamp") or "")
+            ts = parse_iso(obj.get("timestamp"))
             if not within(ts, start, end):
                 continue
             msg = obj.get("message") or {}
             model = msg.get("model")
-            if not model or model == "<synthetic>":
+            aliases = [(kind, value) for kind, value in
+                       (("request", obj.get("requestId")), ("message", msg.get("id")))
+                       if isinstance(value, str) and value]
+            roots = []
+            for alias in aliases:
+                parents.setdefault(alias, alias)
+                key = root(alias)
+                if key not in roots:
+                    roots.append(key)
+            if roots:
+                key = roots[0]
+                for other in roots[1:]:
+                    parents[other] = key
+                    candidate = best.pop(other, None)
+                    if candidate and (key not in best or candidate[0] > best[key][0]):
+                        best[key] = candidate
+
+            usage = msg.get("usage")
+            if not model or model == "<synthetic>" or not isinstance(usage, dict):
                 continue
-            u = msg.get("usage") or {}
-            inp = u.get("input_tokens") or 0
-            cc = u.get("cache_creation") or {}
-            cw1h = cc.get("ephemeral_1h_input_tokens") or 0
-            cw5m = cc.get("ephemeral_5m_input_tokens") or 0
-            cw_total = u.get("cache_creation_input_tokens") or 0
-            if not cw1h and not cw5m:
-                cw5m = cw_total
-            cr = u.get("cache_read_input_tokens") or 0
-            out = u.get("output_tokens") or 0
-            rid = obj.get("requestId") or msg.get("id")
-            if rid:
-                if rid in SEEN_REQUESTS:
-                    continue  # one API request logged once per content block
-                SEEN_REQUESTS.add(rid)
-            provider = classify(model)
-            if provider == "Claude":
-                p = claude_price(model)
-                cost = inp * p[0] + cr * p[1] + cw5m * p[2] + cw1h * p[3] + out * p[4]
-                add(ts, model, provider, in_uncached=inp, cache_read=cr,
-                    cache_write=cw5m + cw1h, out=out, cost_usd=cost)
-            elif provider == "DeepSeek":
-                p = deepseek_price(model)
-                cost = inp / 1e6 * p[0] + out / 1e6 * p[1] + cr / 1e6 * p[2]
-                add(ts, model, provider, in_uncached=inp, cache_read=cr,
-                    cache_write=cw_total, out=out, cost_usd=cost)
-            else:
-                add(ts, model, provider, in_uncached=inp, cache_read=cr,
-                    cache_write=cw_total, out=out)
+            inp = token_count(usage.get("input_tokens"))
+            cache = usage.get("cache_creation") or {}
+            cw1h = token_count(cache.get("ephemeral_1h_input_tokens"))
+            cw_total = token_count(usage.get("cache_creation_input_tokens"))
+            cw5m = log_integer(cache.get("ephemeral_5m_input_tokens"))
+            cw5m = max(0, cw_total - cw1h if cw5m is None else cw5m)
+            cr = token_count(usage.get("cache_read_input_tokens"))
+            out = token_count(usage.get("output_tokens"))
+            total = inp + cr + cw5m + cw1h + out
+            if total <= 0:
+                continue
+            candidate = (total, ts, model, inp, cr, cw5m, cw1h, out)
+            if not roots:
+                unidentified.append(candidate)
+            elif key not in best or total > best[key][0]:
+                best[key] = candidate
+
+    for _, ts, model, inp, cr, cw5m, cw1h, out in chain(best.values(), unidentified):
+        provider = classify(model)
+        cost = 0.0
+        if provider == "Claude":
+            price = claude_price(model, inp + cr + cw5m + cw1h)
+            if price is not None:
+                cost = inp * price[0] + cr * price[1] + cw5m * price[2] + cw1h * price[3] + out * price[4]
+        elif provider == "DeepSeek":
+            price = deepseek_price(model)
+            cost = (inp * price[0] + out * price[1] + cr * price[2]) / 1e6
+        add(ts, model, provider, in_uncached=inp, cache_read=cr,
+            cache_write=cw5m + cw1h, out=out, cost_usd=cost)
     return files
+
+
+PI_PROVIDERS = {
+    "deepseek": "DeepSeek",
+    "anthropic": "Claude",
+    "openai": "Codex",
+    "openai-codex": "Codex",
+    "codex": "Codex",
+    "google": "Antigravity",
+}
 
 
 def scan_pi(start, end):
     base = HOME / ".pi" / "agent" / "sessions"
-    if not base.exists():
-        return 0
-    start_utc = start.astimezone(UTC)
     files = 0
-    for path in glob.glob(str(base / "*" / "*.jsonl")):
-        try:
-            if os.path.getmtime(path) < start_utc.timestamp():
-                continue
-        except OSError:
-            continue
+    for path in recent_files(base.glob("*/*.jsonl"), start):
         files += 1
         model = None
         for line in iter_lines(path, must_contain=('"usage"', '"model_change"')):
             obj = json_obj(line)
             if not obj:
                 continue
-            ts = parse_iso(obj.get("timestamp") or "")
             if obj.get("type") == "model_change":
-                if obj.get("modelId"):
-                    model = obj["modelId"]
+                model = obj.get("modelId") or model
                 continue
+            ts = parse_iso(obj.get("timestamp"))
             if obj.get("type") != "message" or not within(ts, start, end):
                 continue
             msg = obj.get("message") or {}
-            provider = msg.get("provider")
-            u = msg.get("usage")
-            if not provider or not u:
+            provider = PI_PROVIDERS.get((msg.get("provider") or "").lower(), "其他")
+            usage = msg.get("usage")
+            if not msg.get("provider") or not usage:
                 continue
-            inp = u.get("input") or 0          # excludes cacheRead
-            cr = u.get("cacheRead") or 0
-            cw = u.get("cacheWrite") or 0
-            out = u.get("output") or 0         # includes reasoning
-            cost_obj = u.get("cost") or {}
-            cost = cost_obj.get("total")
-            m = msg.get("modelId") or model or "unknown"
-            p = deepseek_price(m)
-            cost_est = inp / 1e6 * p[0] + out / 1e6 * p[1] + cr / 1e6 * p[2]
-            add(ts, m, "DeepSeek", in_uncached=inp, cache_read=cr, cache_write=cw,
-                out=out, cost_usd=cost if cost is not None else cost_est)
+            inp = token_count(usage.get("input"))
+            cr = token_count(usage.get("cacheRead"))
+            cw = token_count(usage.get("cacheWrite"))
+            out = token_count(usage.get("output"))
+            cost = (usage.get("cost") or {}).get("total")
+            name = msg.get("modelId") or msg.get("model") or model or "unknown"
+            if cost is None and provider == "DeepSeek":
+                price = deepseek_price(name)
+                cost = (inp * price[0] + out * price[1] + cr * price[2]) / 1e6
+            add(ts, name, provider, in_uncached=inp, cache_read=cr, cache_write=cw,
+                out=out, cost_usd=cost or 0.0)
     return files
+
+
+DSH_VERSIONS = {"session.jsonl.zstd": 1, "session.v3.jsonl.zstd": 3, "session.v4.jsonl.zstd": 4}
 
 
 def scan_dsh(start, end):
     base = HOME / ".dsh" / "sessions"
-    if not base.exists():
-        return 0
-    start_utc = start.astimezone(UTC)
+    selected = {}
+    for path in base.rglob("session*.jsonl.zstd"):
+        version = DSH_VERSIONS.get(path.name)
+        if version and (path.parent not in selected or version > DSH_VERSIONS[selected[path.parent].name]):
+            selected[path.parent] = path
+
     files = 0
-    for path in glob.glob(str(base / "**" / "session.jsonl.zstd"), recursive=True):
-        try:
-            if os.path.getmtime(path) < start_utc.timestamp():
-                continue
-        except OSError:
-            continue
+    for path in recent_files(selected.values(), start):
         files += 1
         try:
-            text = subprocess.run(["zstd", "-dc", path], capture_output=True,
-                                  check=True, timeout=120).stdout.decode("utf-8", "replace")
+            result = subprocess.run(["zstd", "-dc", str(path)], capture_output=True,
+                                    check=True, timeout=120, encoding="utf-8", errors="replace")
         except (subprocess.SubprocessError, OSError):
             continue
-        model = None
-        for line in text.splitlines():
-            if '"time"' not in line:
-                continue
+        model = "deepseek-v4-flash"
+        steps = {}
+        unindexed = []
+        for line in result.stdout.splitlines():
             obj = json_obj(line)
             if not obj:
                 continue
-            t = obj.get("type")
-            ms = obj.get("time")
-            ts = datetime.fromtimestamp(ms / 1000, tz=UTC) if isinstance(ms, (int, float)) else None
-            if t == "request/header":
-                try:
-                    model = obj["data"]["header"]["config"]["model"]
-                except (KeyError, TypeError):
-                    pass
+            kind = obj.get("type")
+            data = obj.get("data") or {}
+            if kind == "request/context":
+                name = data.get("model") or ""
+                provider = data.get("provider") or ""
+                if name or provider:
+                    model = (name or "deepseek-v4-flash") if "deepseek" in (name + provider).lower() else None
                 continue
-            if t != "assistant/chunk" or not within(ts, start, end):
+            if kind == "request/header":
+                name = ((data.get("header") or {}).get("config") or {}).get("model")
+                if isinstance(name, str):
+                    model = name if "deepseek" in name.lower() else None
                 continue
-            chunk = ((obj.get("data") or {}).get("chunk") or {})
-            if chunk.get("type") != "usage":
+            if kind == "assistant/message":
+                usage = data.get("usage")
+            elif kind == "assistant/chunk" and (data.get("chunk") or {}).get("type") == "usage":
+                usage = data["chunk"].get("usage")
+            else:
                 continue
-            u = chunk.get("usage") or {}
-            inp = u.get("inputTokens") or 0      # excludes cacheRead
-            cr = u.get("cacheReadTokens") or 0
-            out = u.get("outputTokens") or 0     # includes reasoningTokens
-            p = deepseek_price(model)
-            cost = inp / 1e6 * p[0] + out / 1e6 * p[1] + cr / 1e6 * p[2]
-            add(ts, model or "deepseek-v4-flash", "DeepSeek", in_uncached=inp,
-                cache_read=cr, out=out, cost_usd=cost)
+            if not model or not isinstance(usage, dict):
+                continue
+            try:
+                ts = datetime.fromtimestamp(float(obj["time"]) / 1000, tz=UTC)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                continue
+            inp = token_count(usage.get("inputTokens"))
+            cr = token_count(usage.get("cacheReadTokens"))
+            out = token_count(usage.get("outputTokens"))
+            total = max(inp + cr + out, token_count(usage.get("totalTokens")))
+            row = (total, ts, model, inp, cr, out)
+            turn, step = log_integer(data.get("turn")), log_integer(data.get("step"))
+            if turn is not None and step is not None:
+                key = (turn, step)
+                if key not in steps or total > steps[key][0]:
+                    steps[key] = row
+            elif kind == "assistant/chunk":
+                unindexed.append(row)
+
+        for _, ts, model, inp, cr, out in chain(steps.values(), unindexed):
+            if within(ts, start, end):
+                price = deepseek_price(model)
+                cost = (inp * price[0] + out * price[1] + cr * price[2]) / 1e6
+                add(ts, model, "DeepSeek", in_uncached=inp, cache_read=cr, out=out, cost_usd=cost)
     return files
 
 
@@ -532,21 +609,14 @@ def _extract_antigravity_model(obj):
         return obj["model"].strip()
     if obj.get("type") != "USER_INPUT":
         return None
-    content = obj.get("content") or ""
-    marker = "changed setting `Model Selection` from "
-    idx = content.rfind(marker)
-    if idx < 0:
+    content = obj.get("content")
+    if not isinstance(content, str):
         return None
-    after = content[idx + len(marker):]
-    to_idx = after.find(" to ")
-    if to_idx < 0:
+    notices = re.split(r'changed setting [`"]?Model Selection[`"]? from ', content)
+    if len(notices) == 1 or " to " not in notices[-1]:
         return None
-    val = after[to_idx + 4:]
-    for sep in (".", "\n", "<"):
-        s_idx = val.find(sep)
-        if s_idx >= 0:
-            val = val[:s_idx]
-    val = val.strip()
+    value = notices[-1].split(" to ", 1)[1]
+    val = re.split(r"(?<!\d)\.|\.(?!\d)|[\r\n<]", value, maxsplit=1)[0].strip()
     if not val or val.lower() == "none":
         return None
     if val.endswith(")") and " (" in val:
@@ -588,7 +658,7 @@ def scan_antigravity(start, end):
         model = "gemini"
         by_step = {}
         unindexed = []
-        for line in iter_lines(path, must_contain=('"PLANNER_RESPONSE"', '"Model Selection"', '"model"')):
+        for line in iter_lines(path, must_contain=('"PLANNER_RESPONSE"', 'Model Selection', '"model"')):
             obj = json_obj(line)
             if not obj:
                 continue
@@ -697,7 +767,10 @@ def stacked_bar_chart(days, series, values, height=300, unit="tokens", money=Fal
     L, R, T, B = 56, 12, 16, 26
     plot_w, plot_h = W - L - R, height - T - B
     totals = {d: sum(values.get((d, s), 0) for s in series) for d in days}
-    vmax = max(totals.values()) or 1
+    vmax = max(totals.values(), default=0)
+    if vmax <= 0:
+        label = "此期间暂无花费数据" if money else "此期间暂无 Token 用量"
+        return f'<p class="muted" role="status">{label}</p>'
     # nice ceiling
     import math
     mag = 10 ** math.floor(math.log10(vmax))
@@ -778,7 +851,7 @@ def build_html(start, end, day_totals, model_totals, provider_totals, files_seen
     total_turns = sum(c["turns"] for c in USAGE.values())
     cny_eq = total_usd * USD_TO_CNY + total_cny
     active_days = len([d for d in days if day_totals[d].get("__total_tok", 0) > 0])
-    peak_day = max(days, key=lambda d: day_totals[d].get("__total_tok", 0)) if days else "-"
+    peak_day = max(days, key=lambda d: day_totals[d].get("__total_tok", 0)) if active_days else "-"
 
     now = datetime.now(CST).strftime("%Y-%m-%d %H:%M")
     h = [f"""<!DOCTYPE html>
@@ -800,7 +873,7 @@ def build_html(start, end, day_totals, model_totals, provider_totals, files_seen
     + {fmt_cny(total_cny)}（DeepSeek，原生计价）</div></div>
   <div class="card"><div class="k">LLM 调用次数</div>
     <div class="v">{fmt_int(total_turns)}</div>
-    <div class="d">一次 API 请求记一次（Claude 按 requestId 去重）</div></div>
+    <div class="d">Claude 请求按 requestId 与 message.id 合并</div></div>
   <div class="card"><div class="k">活跃天数 / 峰值日</div>
     <div class="v">{active_days} 天</div>
     <div class="d">峰值 {peak_day}（{fmt_tok(day_totals[peak_day]["__total_tok"] if peak_day in day_totals else 0)} tokens）</div></div>
@@ -835,7 +908,7 @@ Kimi 只计 usageScope=turn 的记录（session 级累计行不重复计）。</
 Plan value 同一价格表），并非现金支出；<b>DeepSeek 为真实按量支出</b>（pi 记录精确成本，dsh
 与经 Claude Code 路由的调用按模型价目估算）；<b>Kimi（k3-256k）按 Moonshot 平台价 $3/$15、缓存命中 $0.30 每百万 token 估算</b>
 （kimi-for-coding 为同一模型的套餐别名，按同价估算），Kimi Coding 套餐额度内实际不产生现金。</li>
-<li><b>已知误差</b>：Claude 日志按 requestId 去重（同一请求按内容块重复落盘，77% 请求落盘 2 行）；dsh 的费用为估算值；Codex 逐轮
+<li><b>已知误差</b>：Claude 同一请求保留 Token 数最高的记录，未识别型号仅统计用量；dsh 的费用为估算值；Codex 逐轮
 累加比日志自带累计账本高约 1%（失败轮次回冲）。Cursor / Gemini CLI / opencode 本地无可用
 用量记录，未纳入。</li>
 """ + ("""<li><b>调度重试</b>：同日同项目同提示词的重复会话（调度器反复拉起）未计入，
@@ -858,10 +931,15 @@ def main():
     ap.add_argument("--out", default=None, help="输出 HTML 路径")
     args = ap.parse_args()
 
-    start = (datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=CST)
-             if args.start else DEFAULT_START)
-    end = ((datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=CST) + timedelta(days=1) - timedelta(seconds=1))
-           if args.end else datetime.now(CST))
+    try:
+        start = (datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=CST)
+                 if args.start else DEFAULT_START)
+        end = (datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=CST)
+               + timedelta(days=1, microseconds=-1) if args.end else datetime.now(CST))
+    except (ValueError, OverflowError):
+        ap.error("--start 和 --end 必须是有效的 YYYY-MM-DD 日期")
+    if start.date() > end.date():
+        ap.error("--start 不能晚于 --end")
     out = args.out or str(Path(__file__).resolve().parent.parent / "usage-report.html")
 
     n = {}

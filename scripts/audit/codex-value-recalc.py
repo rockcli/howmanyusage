@@ -21,48 +21,22 @@ Usage:
 
 import collections
 import datetime
-import glob
 import json
-import os
+import sys
+from pathlib import Path
 
-HOME = os.path.expanduser("~")
-STATE = os.path.join(HOME, ".config/howmanyusage/state.json")
+# Direct execution starts with scripts/audit on the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Keep the CLI read-only when importing the shared parser.
+from usage_report import codex_files, read_codex_session
+
+HOME = Path.home()
+STATE = HOME / ".config/howmanyusage/state.json"
 APPLE_EPOCH_OFFSET = 978307200  # state.json encodes Date as seconds since 2001-01-01
 BIN = datetime.timedelta(minutes=15)
-SCAN_DAYS = 9
-
-# $/token, standard short-context API rates; cached input is a subset of input.
-# Cross-checked against the official Codex credits table (1 credit ~ $0.04):
-#   gpt-6.1-sol 50/2.5/250 cr per MTok = $2 / $0.10 / $10
-PRICES = {
-    "gpt-6.1-sol": (2.0e-6, 0.1e-6, 10.0e-6),
-    "gpt-6-sol": (2.0e-6, 0.2e-6, 10.0e-6),
-    "gpt-6-luna": (0.1e-6, 0.01e-6, 0.5e-6),
-    "gpt-6-astra": (10.0e-6, 1.0e-6, 50.0e-6),
-    "gpt-5.6-sol": (4.0e-6, 0.4e-6, 20.0e-6),
-    "gpt-5.6-terra": (2.0e-6, 0.2e-6, 12.0e-6),
-    "gpt-5.6-luna": (0.2e-6, 0.02e-6, 1.2e-6),
-    "gpt-5.5": (5.0e-6, 0.5e-6, 30.0e-6),
-    "gpt-5.4": (2.5e-6, 0.25e-6, 15.0e-6),
-    "gpt-5.3-codex": (1.75e-6, 0.175e-6, 14.0e-6),
-    "gpt-5.2-codex": (1.75e-6, 0.175e-6, 14.0e-6),
-    "gpt-5.1-codex": (1.25e-6, 0.125e-6, 10.0e-6),
-    "gpt-5-codex": (1.25e-6, 0.125e-6, 10.0e-6),
-}
 
 PLAN_PRICE_USD = {"pro 5x": 100.0, "pro 20x": 200.0, "plus": 20.0}
-
-
-def parse_ts(value):
-    """Rollout timestamps are ISO-8601 UTC; return local naive datetime."""
-    try:
-        return (
-            datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-            .astimezone()
-            .replace(tzinfo=None)
-        )
-    except (TypeError, ValueError):
-        return None
 
 
 def read_state():
@@ -98,49 +72,21 @@ def window_bounds(state):
     return start, used, reset, anchors
 
 
-def collect_turns(start):
-    """Every priced `last_token_usage` event inside the window."""
-    today = datetime.datetime.now()
+def collect_turns(start, end=None):
+    """Collect canonical and legacy usage events inside the audit window."""
+    lower = start.astimezone() if start is not None else None
+    upper = end.astimezone() if end is not None else datetime.datetime.now().astimezone()
+    response_ids = set()
     turns = []
-    for offset in range(-SCAN_DAYS, 1):
-        day = (today + datetime.timedelta(days=offset)).strftime("%Y/%m/%d")
-        for path in glob.glob(os.path.join(HOME, ".codex/sessions", day, "*.jsonl")):
-            model = None
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if '"token_count"' not in line and '"turn_context"' not in line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except ValueError:
-                        continue
-                    kind = entry.get("type")
-                    if kind == "turn_context":
-                        name = (entry.get("payload") or {}).get("model")
-                        if name:
-                            model = name
-                        continue
-                    payload = entry.get("payload") or {}
-                    if payload.get("type") != "token_count":
-                        continue
-                    usage = (payload.get("info") or {}).get("last_token_usage") or {}
-                    ts = parse_ts(entry.get("timestamp"))
-                    if not usage or ts is None or (start and ts < start):
-                        continue
-                    pct = None
-                    limits = payload.get("rate_limits") or {}
-                    for slot in ("primary", "secondary"):
-                        candidate = limits.get(slot) or {}
-                        if candidate.get("window_minutes") == 10080:
-                            pct = candidate.get("used_percent")
-                    inp = usage.get("input_tokens", 0) or 0
-                    cached = usage.get("cached_input_tokens", 0) or 0
-                    out = usage.get("output_tokens", 0) or 0
-                    price = PRICES.get(model)
-                    cost = 0.0
-                    if price:
-                        cost = max(0, inp - cached) * price[0] + cached * price[1] + out * price[2]
-                    turns.append(dict(ts=ts, cost=cost, tokens=inp + out, model=model, pct=pct))
+    for path in codex_files(Path(HOME), lower):
+        try:
+            _, events = read_codex_session(path, lower, upper, response_ids)
+        except OSError:
+            continue
+        for event in events:
+            ts = event.ts.astimezone().replace(tzinfo=None)
+            turns.append(dict(ts=ts, cost=event.cost, tokens=event.input + event.output,
+                              model=event.model, pct=event.pct))
     turns.sort(key=lambda t: t["ts"])
     return turns
 
@@ -211,7 +157,7 @@ def main():
     if start is None or not used:
         print("no Codex weekly window found in state.json")
         return
-    turns = collect_turns(start)
+    turns = collect_turns(start, min(reset, datetime.datetime.now()))
     total_cost = sum(t["cost"] for t in turns)
     mix = collections.Counter(t["model"] for t in turns)
 

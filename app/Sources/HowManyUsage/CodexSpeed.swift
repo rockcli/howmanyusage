@@ -68,6 +68,7 @@ enum CodexSpeed {
         /// Transcript timing includes waiting before output, unlike output-stage timing.
         var includesWait = false
         var cacheUsage: CacheUsage? = nil
+        var turnID: String? = nil
         var rate: Double? {
             guard let outputSeconds, outputSeconds.isFinite, outputSeconds >= 0.5, outputTokens > 0 else { return nil }
             return Double(outputTokens) / outputSeconds
@@ -89,6 +90,14 @@ enum CodexSpeed {
         let label: String
         let seconds: Double
         let completedAt: Date
+        var model: String = ""
+        var turnID: String? = nil
+
+        var modelName: String {
+            if !model.isEmpty { return model }
+            guard let separator = label.range(of: " · ") else { return label }
+            return String(label[..<separator.lowerBound])
+        }
     }
 
     struct Snapshot: Sendable {
@@ -96,6 +105,7 @@ enum CodexSpeed {
         var firstTokens: [FirstToken] = []
         var observedModels: [String: Date] = [:]
         var now = Date()
+        var completionFirstTokens: [FirstToken] = []
 
         struct Row {
             let name: String
@@ -112,12 +122,19 @@ enum CodexSpeed {
                 return "\(name.padding(toLength: max(25, name.count + 2), withPad: " ", startingAt: 0))\(wait.padding(toLength: 9, withPad: " ", startingAt: 0))\(output.padding(toLength: 14, withPad: " ", startingAt: 0))\(cache)"
             }
         }
-        static let explanation = "Passive local logs: models seen in 24h, timing and cache averages over 4h, efforts combined. Cache is input-token-weighted cache reads / total input from the same observed response samples; missing or invalid fields are excluded. Output tok/s excludes TTFT waiting and tool runtime whenever first-token or stream timing is recorded (Codex, DeepSeek, Antigravity agy-speed.json); models without first-token timing (Claude) fall back to end-to-end transcript duration and are prefixed with ~."
+        static let explanation = "Passive local logs: models seen in 24h, timing and cache averages over 4h, efforts combined. Cache is input-token-weighted cache reads / total input from the same observed response samples; missing or invalid fields are excluded. Output tok/s uses output-stage timing when available from Codex, DeepSeek, Claude statusline, or Antigravity agy-speed.json. End-to-end transcript estimates include waiting and are prefixed with ~."
         var rows: [Row] {
             let recent = samples.filter { (0...14400).contains(now.timeIntervalSince($0.completedAt)) }
             let observed = observedModels.filter { (0...86_400).contains(now.timeIntervalSince($0.value)) }.keys
             let measured = samples.filter { (0...86_400).contains(now.timeIntervalSince($0.completedAt)) && $0.family != nil }.map(\.model)
-            let models = Set(observed).union(measured).sorted { left, right in
+            let completions = completionFirstTokens.filter {
+                (0...86_400).contains(now.timeIntervalSince($0.completedAt))
+            }
+            let completionModels = completions.map(\.modelName).filter { !$0.isEmpty }
+            let completionWaits = Dictionary(grouping: completions.filter {
+                now.timeIntervalSince($0.completedAt) <= 14_400
+            }, by: \.modelName)
+            let models = Set(observed).union(measured).union(completionModels).sorted { left, right in
                 func rank(_ name: String) -> Int {
                     let lower = name.lowercased()
                     if lower.contains("sol") { return 0 }
@@ -132,7 +149,8 @@ enum CodexSpeed {
             }
             return models.map { model in
                 let group = recent.filter { $0.model == model }
-                let waits = group.compactMap(\.waitSeconds).filter { $0.isFinite && $0 >= 0 }.sorted()
+                let waits = (group.compactMap(\.waitSeconds) + (completionWaits[model] ?? []).map(\.seconds))
+                    .filter { $0.isFinite && $0 >= 0 }.sorted()
                 let medianTTFT: Double? = {
                     guard !waits.isEmpty else { return nil }
                     let mid = waits.count / 2
@@ -178,8 +196,11 @@ enum CodexSpeed {
         private var awaitingLegacyUsage: Response?
         private var responseIDs: Set<String> = []
         private var responseOrder: [String] = []
+        private var currentTurnHasDerivedWait = false
+        private var lastMeasuredCompletionTurnID: String?
         private(set) var samples: [Sample] = []
         private(set) var firstTokens: [String: FirstToken] = [:]
+        private(set) var completionFirstTokens: [FirstToken] = []
 
         mutating func seedTurnContext(model: String?, effort: String?, turnID: String?) {
             if let model, !model.isEmpty { self.model = model }
@@ -198,6 +219,7 @@ enum CodexSpeed {
             if type == "turn_context" {
                 // A model is only attributed from this turn's recorded settings.
                 let nextTurn = payload["turn_id"] as? String
+                if nextTurn != turnID { currentTurnHasDerivedWait = false }
                 if let turnID, let nextTurn, nextTurn != turnID {
                     current = Response()
                     awaitingLegacyUsage = nil
@@ -210,6 +232,7 @@ enum CodexSpeed {
                 current = Response(start: timestamp)
                 awaitingLegacyUsage = nil
                 turnID = payload["turn_id"] as? String
+                currentTurnHasDerivedWait = false
                 model = nil
                 effort = "unknown effort"
             }
@@ -261,12 +284,24 @@ enum CodexSpeed {
                 if current.end != nil { current = Response() }
             }
             if type == "event_msg", ["task_complete", "task_completed", "turn_aborted"].contains(payload["type"] as? String ?? "") {
+                let completedTurn = payload["turn_id"] as? String
+                if let completedTurn, let turnID, completedTurn != turnID { return }
+                let measuredTurn = completedTurn ?? turnID
                 if payload["type"] as? String != "turn_aborted",
-                   let ms = (payload["time_to_first_token_ms"] as? NSNumber)?.doubleValue, ms.isFinite, ms >= 0,
-                   let model, let timestamp {
+                   let ms = UsageNumbers.finite(payload["time_to_first_token_ms"]), ms >= 0,
+                   let model, !model.isEmpty, let timestamp {
                     let label = "\(model) · \(effort)"
-                    firstTokens[label] = FirstToken(label: label, seconds: ms / 1000, completedAt: timestamp)
+                    let sample = FirstToken(label: label, seconds: ms / 1000, completedAt: timestamp,
+                                            model: model, turnID: measuredTurn)
+                    firstTokens[label] = sample
+                    if !currentTurnHasDerivedWait, measuredTurn == nil || measuredTurn != lastMeasuredCompletionTurnID {
+                        completionFirstTokens.append(sample)
+                        if completionFirstTokens.count > 512 { completionFirstTokens.removeFirst() }
+                    }
+                    lastMeasuredCompletionTurnID = measuredTurn
                 }
+                if currentTurnHasDerivedWait { lastMeasuredCompletionTurnID = measuredTurn }
+                currentTurnHasDerivedWait = false
                 current = Response()
                 awaitingLegacyUsage = nil
             }
@@ -281,10 +316,11 @@ enum CodexSpeed {
             let identity = id ?? "legacy:\(start.timeIntervalSince1970):\(end.timeIntervalSince1970):\(tokens)"
             let first = response.firstOutput.flatMap { $0 <= end ? $0 : nil }
             let wait = first.map { $0.timeIntervalSince(start) }
+            if wait != nil { currentTurnHasDerivedWait = true }
             let output = first.map { end.timeIntervalSince($0) }.flatMap { $0 >= 0.5 ? $0 : nil }
             samples.append(Sample(responseID: identity, model: model, effort: effort, outputTokens: tokens,
                                   seconds: seconds, completedAt: end, waitSeconds: wait, outputSeconds: output,
-                                  cacheUsage: CacheUsage.codex(usage)))
+                                  cacheUsage: CacheUsage.codex(usage), turnID: turnID))
             if samples.count > 2048 { samples.removeFirst(samples.count - 2048) }
         }
     }
@@ -303,16 +339,23 @@ enum CodexSpeed {
 /// One serial sampler owns cursors. Initial reads and incremental reads are bounded;
 /// partial final lines are retried, and rotation/truncation resets the parser.
 final class CodexSpeedScanner: @unchecked Sendable {
+    private enum WaitIdentity: Hashable {
+        case turn(model: String, id: String)
+        case measurement(model: String, completedAt: Date, seconds: Double)
+    }
+
     private struct Cursor {
         var offset: UInt64 = 0
         var identity: UInt64 = 0
         var session = CodexSpeed.Session()
+        var discardingOversizedLine = false
     }
     private var cursors: [String: Cursor] = [:]
     private let home: URL
     private var paths: [URL] = []
     private var discoveredAt = Date.distantPast
     private let limit = 2 * 1_048_576
+    private(set) var lastSeedBytesReadForTesting: UInt64 = 0
 
     init(home: URL? = nil) {
         self.home = home ?? ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
@@ -340,13 +383,25 @@ final class CodexSpeedScanner: @unchecked Sendable {
         }
         for path in paths { read(path) }
         let cutoff = now.addingTimeInterval(-86_400)
+        let cursorSamples = cursors.values.flatMap { $0.session.samples }
         var seenResponses = Set<String>()
-        let samples = cursors.values.flatMap { $0.session.samples }.filter {
+        let samples = cursorSamples.filter {
             $0.completedAt >= cutoff && $0.completedAt <= now && seenResponses.insert($0.responseID).inserted
         }
         let firstTokens = Dictionary(grouping: cursors.values.flatMap { $0.session.firstTokens.values }.filter { $0.completedAt >= cutoff && $0.completedAt <= now }, by: \.label)
             .values.compactMap { $0.max { $0.completedAt < $1.completedAt } }
-        return CodexSpeed.Snapshot(samples: samples, firstTokens: firstTokens, now: now)
+        var seenWaits = Set(cursorSamples.compactMap { sample -> WaitIdentity? in
+            guard sample.waitSeconds != nil, let turnID = sample.turnID else { return nil }
+            return .turn(model: sample.model, id: turnID)
+        })
+        let completionFirstTokens = cursors.values.flatMap { $0.session.completionFirstTokens }.filter { completion in
+            guard completion.completedAt >= cutoff, completion.completedAt <= now else { return false }
+            let identity: WaitIdentity = completion.turnID.map { .turn(model: completion.modelName, id: $0) }
+                ?? .measurement(model: completion.modelName, completedAt: completion.completedAt, seconds: completion.seconds)
+            return seenWaits.insert(identity).inserted
+        }
+        return CodexSpeed.Snapshot(samples: samples, firstTokens: firstTokens, now: now,
+                                   completionFirstTokens: completionFirstTokens)
     }
 
     private func read(_ url: URL) {
@@ -358,80 +413,103 @@ final class CodexSpeedScanner: @unchecked Sendable {
             let size = try handle.seekToEnd()
             var cursor = cursors[url.path] ?? Cursor()
             if cursor.identity != identity || size < cursor.offset { cursor = Cursor(identity: identity) }
-            cursors[url.path] = cursor
-            let start = cursor.offset == 0 && size > UInt64(limit) ? size - UInt64(limit) : cursor.offset
-            if start > 0 && cursor.offset == 0 {
-                seedLatestTurnContext(handle: handle, upTo: start, session: &cursor.session)
+            defer { cursors[url.path] = cursor }
+            if cursor.offset == 0 && size > UInt64(limit) {
+                let start = size - UInt64(limit)
+                try handle.seek(toOffset: start - 1)
+                guard let boundary = try handle.read(upToCount: 2), boundary.count == 2 else { return }
+                seedLatestTurnContext(handle: handle, upTo: start, endsAtRecordBoundary: boundary.contains(10),
+                                      session: &cursor.session)
+                cursor.offset = start
+                // The tail can start in the middle of a record.
+                cursor.discardingOversizedLine = boundary.first != 10
             }
-            try handle.seek(toOffset: start)
-            let data = try handle.read(upToCount: limit) ?? Data()
-            guard let newline = data.lastIndex(of: 10) else { return }
-            var complete = data.prefix(through: newline)
-            if start > 0 && cursor.offset == 0, let first = complete.firstIndex(of: 10) {
-                complete = complete.suffix(from: complete.index(after: first))
-            }
-            for line in complete.split(separator: 10) {
-                if let record = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
-                    cursor.session.consume(record)
+
+            while cursor.offset < size {
+                let start = cursor.offset
+                try handle.seek(toOffset: start)
+                guard let data = try handle.read(upToCount: Int(min(size - start, UInt64(limit)))), !data.isEmpty else { return }
+                let recordsStart: Int
+                if cursor.discardingOversizedLine {
+                    guard let newline = data.firstIndex(of: 10) else {
+                        cursor.offset += UInt64(data.count)
+                        continue
+                    }
+                    recordsStart = data.index(after: newline)
+                    cursor.offset += UInt64(recordsStart)
+                    cursor.discardingOversizedLine = false
+                } else {
+                    recordsStart = data.startIndex
                 }
+                guard let newline = data[recordsStart...].lastIndex(of: 10) else {
+                    if recordsStart != data.startIndex { continue }
+                    guard data.count == limit else { return }
+                    cursor.offset += UInt64(data.count)
+                    cursor.discardingOversizedLine = true
+                    continue
+                }
+                for line in data[recordsStart..<newline].split(separator: 10) {
+                    if let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                        cursor.session.consume(record)
+                    }
+                }
+                cursor.offset = start + UInt64(data.index(after: newline))
+                return
             }
-            cursor.offset = start + UInt64(newline + 1)
-            cursors[url.path] = cursor
         } catch { /* A locked, missing or malformed log cannot produce a speed. */ }
     }
 
     /// Recover the latest turn_context (model/effort/turn_id) when initial reading skips
     /// past the start of a >2MB session file.
-    private func seedLatestTurnContext(handle: FileHandle, upTo limitOffset: UInt64, session: inout CodexSpeed.Session) {
+    private func seedLatestTurnContext(handle: FileHandle, upTo limitOffset: UInt64, endsAtRecordBoundary: Bool,
+                                       session: inout CodexSpeed.Session) {
         let marker = Data("\"turn_context\"".utf8)
-        let chunkSize = 512 * 1024
+        let chunkSize: UInt64 = 512 * 1024
         let maxLineBytes = 1_048_576
-        try? handle.seek(toOffset: 0)
-        var offset: UInt64 = 0
-        var carry = Data()
-        var dropUntilNewline = false
-        var latest: (model: String, effort: String?, turnID: String?)?
+        var end = limitOffset
+        var suffix = Data()
+        var discarding = !endsAtRecordBoundary
+        lastSeedBytesReadForTesting = 0
 
-        func inspectLine(_ line: Data) {
+        func seedIfTurnContext(_ prefix: Data) -> Bool {
+            guard prefix.count <= maxLineBytes - suffix.count else { return false }
+            let line = suffix.isEmpty ? prefix : prefix + suffix
             guard line.range(of: marker) != nil,
                   let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   record["type"] as? String == "turn_context",
                   let payload = record["payload"] as? [String: Any],
-                  let model = payload["model"] as? String, !model.isEmpty else { return }
-            latest = (model, payload["effort"] as? String, payload["turn_id"] as? String)
+                  let model = payload["model"] as? String, !model.isEmpty else { return false }
+            session.seedTurnContext(model: model, effort: payload["effort"] as? String, turnID: payload["turn_id"] as? String)
+            return true
         }
 
-        while offset < limitOffset {
-            let toRead = min(chunkSize, Int(limitOffset - offset))
-            guard let chunk = try? handle.read(upToCount: toRead), !chunk.isEmpty else { break }
-            offset += UInt64(chunk.count)
-            var cursor = chunk.startIndex
-            while cursor < chunk.endIndex {
-                if let nl = chunk[cursor...].firstIndex(of: 10) {
-                    if !dropUntilNewline {
-                        if carry.count + (nl - cursor) <= maxLineBytes {
-                            carry.append(contentsOf: chunk[cursor..<nl])
-                            inspectLine(carry)
-                        }
-                    }
-                    carry.removeAll(keepingCapacity: true)
-                    dropUntilNewline = false
-                    cursor = chunk.index(after: nl)
+        while end > 0 {
+            let length = min(end, chunkSize)
+            let start = end - length
+            guard (try? handle.seek(toOffset: start)) != nil,
+                  let chunk = try? handle.read(upToCount: Int(length)), chunk.count == Int(length) else { return }
+            lastSeedBytesReadForTesting += UInt64(chunk.count)
+
+            var upper = chunk.endIndex
+            while let newline = chunk[..<upper].lastIndex(of: 10) {
+                if !discarding, seedIfTurnContext(chunk[chunk.index(after: newline)..<upper]) { return }
+                suffix.removeAll(keepingCapacity: true)
+                discarding = false
+                upper = newline
+            }
+
+            if !discarding {
+                let prefix = chunk[..<upper]
+                if start == 0 {
+                    _ = seedIfTurnContext(prefix)
+                } else if prefix.count > maxLineBytes - suffix.count {
+                    suffix.removeAll(keepingCapacity: false)
+                    discarding = true
                 } else {
-                    if !dropUntilNewline {
-                        if carry.count + (chunk.endIndex - cursor) > maxLineBytes {
-                            carry.removeAll(keepingCapacity: false)
-                            dropUntilNewline = true
-                        } else {
-                            carry.append(contentsOf: chunk[cursor..<chunk.endIndex])
-                        }
-                    }
-                    break
+                    suffix = prefix + suffix
                 }
             }
-        }
-        if let latest {
-            session.seedTurnContext(model: latest.model, effort: latest.effort, turnID: latest.turnID)
+            end = start
         }
     }
 }

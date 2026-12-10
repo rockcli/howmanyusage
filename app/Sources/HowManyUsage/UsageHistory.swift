@@ -80,16 +80,35 @@ enum UsageHistoryScanner {
         return best.values.sorted { $0.modified > $1.modified }.map(\.url)
     }
 
-    private struct Request: Codable { var date: Date; var tokens: Int }
-    private struct FileCache: Codable {
-        var modified: Date
-        var size: Int
-        var coveredFrom: Date
-        var days: [UsageHistory.Day]
-        var requests: [String: Request]
+    private struct CodexResponse: Codable {
+        let id: String
+        let ts: Date
+        let tokens: Int
     }
+
+    private struct AntigravityStep: Codable {
+        let ts: Date
+        let tokens: Int
+    }
+
+    private struct FileCache: AccountingFileCache {
+        var modified = Date.distantPast
+        var size = 0
+        var inode: UInt64?
+        var parsedOffset: UInt64 = 0
+        var prefixDigest: String?
+        var coveredFrom = Date.distantPast
+        var upperBound = Date.distantPast
+        var hadFutureEntries = false
+        var days: [Date: UsageHistory.Day] = [:]
+        var claudeRequests: [ClaudeAccounting.Request] = []
+        var codexState = CodexAccountingState()
+        var codexResponses: [CodexResponse] = []
+        var antigravitySteps: [Int: [Date: AntigravityStep]] = [:]
+    }
+
     private struct Cache: Codable {
-        var version = 3
+        var version = 4
         var files: [String: FileCache] = [:]
     }
     private static func cacheDirectory(_ home: URL) -> URL {
@@ -117,202 +136,201 @@ enum UsageHistoryScanner {
         let today = calendar.startOfDay(for: now)
         let start = calendar.date(byAdding: .day, value: -(dayCount - 1), to: today)!
         var days = (0..<dayCount).map { UsageHistory.Day(date: calendar.date(byAdding: .day, value: $0, to: start)!) }
-        let emptyDays = days
         let directory = cacheDirectory(home)
         let indexURL = directory.appendingPathComponent("usage-history-index.json")
         let snapshotURL = directory.appendingPathComponent("usage-history.json")
         let oldCache = (try? Data(contentsOf: indexURL)).flatMap { try? JSONDecoder().decode(Cache.self, from: $0) }
-        let oldFiles = oldCache?.version == 3 ? (oldCache?.files ?? [:]) : [:]
+        let oldFiles = oldCache?.version == 4 ? (oldCache?.files ?? [:]) : [:]
         var nextFiles: [String: FileCache] = [:]
-        var globalRequests: [String: Request] = [:]
-        var fileRequests: [String: Request] = [:]
+        var requests = ClaudeAccounting.Requests()
+        var responseIDs = Set<String>()
         let hadSnapshot = FileManager.default.fileExists(atPath: snapshotURL.path)
         var lastCheckpoint = Date()
         var lastUpdate = Date.distantPast
+
+        func index(_ date: Date) -> Int? {
+            guard date >= start, date <= now, let i = calendar.dateComponents([.day], from: start, to: date).day,
+                  days.indices.contains(i) else { return nil }
+            return i
+        }
+        func history() -> UsageHistory {
+            var combined = days
+            for request in requests.values {
+                guard let i = index(request.timestamp) else { continue }
+                combined[i].claude = UsageNumbers.sum(combined[i].claude, request.tokens)
+                combined[i].observed = true
+            }
+            return UsageHistory(days: combined)
+        }
         func publish(force: Bool = false) {
             guard progress != nil, force || Date().timeIntervalSince(lastUpdate) >= 1 else { return }
             lastUpdate = Date()
-            progress?(UsageHistory(days: days))
+            progress?(history())
         }
-        publish(force: true)
-        let fractional = ISO8601DateFormatter(); fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        func date(_ row: [String: Any]) -> Date? {
-            if let s = (row["timestamp"] as? String) ?? (row["created_at"] as? String) { return fractional.date(from: s) ?? plain.date(from: s) }
-            if let ms = row["time"] as? NSNumber { return UsageNumbers.date(epoch: ms.doubleValue / 1000) }
-            return nil
+        func record(_ count: Int, at ts: Date, in entry: inout FileCache,
+                    field: WritableKeyPath<UsageHistory.Day, Int>) {
+            guard count > 0, ts >= entry.coveredFrom else { return }
+            let day = calendar.startOfDay(for: ts)
+            var bucket = entry.days[day] ?? UsageHistory.Day(date: day)
+            bucket[keyPath: field] = UsageNumbers.sum(bucket[keyPath: field], count)
+            bucket.observed = true
+            entry.days[day] = bucket
         }
-        func index(_ date: Date) -> Int? {
-            guard date >= start, date <= now, let i = calendar.dateComponents([.day], from: start, to: date).day, days.indices.contains(i) else { return nil }
-            return i
-        }
-        func number(_ v: Any?) -> Int { UsageNumbers.count(v) }
-        func files(_ path: String, matches: (URL) -> Bool) -> [URL] {
-            guard let e = FileManager.default.enumerator(at: home.appendingPathComponent(path), includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return [] }
-            var result: [(url: URL, modified: Date)] = []
-            for case let url as URL in e where matches(url) {
-                if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified >= start { result.append((url, modified)) }
-            }
-            return result.sorted { $0.modified > $1.modified }.map(\.url)
-        }
-        func records(_ text: String, matching types: [String], _ handle: ([String: Any]) -> Void) {
-            for (lineNumber, line) in text.split(separator: "\n").enumerated() {
-                _ = lineNumber
-                guard types.contains(where: { line.contains($0) }) else { continue }
-                if line.contains("assistant/chunk"), !line.contains("\"usage\"") { continue }
-                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-                handle(row)
-            }
-        }
-        func records(_ file: URL, matching types: [String], _ handle: ([String: Any]) -> Void) -> Bool {
-            LocalJSONL.read(file, matching: { line in types.contains(where: { line.contains($0) }) }) { _, row in
-                handle(row)
-            }
-        }
-        func process(_ file: URL, _ parse: () -> Bool) {
-            guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  let modified = values.contentModificationDate, let size = values.fileSize else { return }
-            let key = file.path
-            let entry: FileCache
-            if let old = oldFiles[key], old.modified == modified, old.size == size, old.coveredFrom <= start {
-                entry = old
-            } else {
-                onFileRead?(file)
-                let accumulated = days
-                days = emptyDays
-                fileRequests = [:]
-                let success = parse()
-                let parsedDays = days.filter(\.observed)
-                days = accumulated
-                guard success else { return }
-                entry = FileCache(modified: modified, size: size, coveredFrom: start, days: parsedDays, requests: fileRequests)
-            }
-            nextFiles[key] = entry
-            for day in entry.days {
+        func merge(_ entry: FileCache) {
+            for day in entry.days.values {
                 guard let i = index(day.date) else { continue }
-                days[i].codex = UsageNumbers.sum(days[i].codex, day.codex); days[i].claude = UsageNumbers.sum(days[i].claude, day.claude)
-                days[i].deepseek = UsageNumbers.sum(days[i].deepseek, day.deepseek); days[i].antigravity = UsageNumbers.sum(days[i].antigravity, day.antigravity)
+                days[i].codex = UsageNumbers.sum(days[i].codex, day.codex)
+                days[i].deepseek = UsageNumbers.sum(days[i].deepseek, day.deepseek)
+                days[i].antigravity = UsageNumbers.sum(days[i].antigravity, day.antigravity)
                 days[i].prompts = UsageNumbers.sum(days[i].prompts, day.prompts)
                 days[i].observed = days[i].observed || day.observed
             }
-            for (id, request) in entry.requests {
-                guard let i = index(request.date), request.tokens > (globalRequests[id]?.tokens ?? 0) else { continue }
-                if let old = globalRequests[id], let oldIndex = index(old.date) { days[oldIndex].claude = max(0, days[oldIndex].claude) - min(max(0, days[oldIndex].claude), max(0, old.tokens)) }
-                globalRequests[id] = request
-                days[i].claude = UsageNumbers.sum(days[i].claude, request.tokens); days[i].observed = true
+            for response in entry.codexResponses {
+                guard let i = index(response.ts), responseIDs.insert(response.id).inserted, response.tokens > 0 else {
+                    continue
+                }
+                days[i].codex = UsageNumbers.sum(days[i].codex, response.tokens)
+                days[i].observed = true
             }
+            for request in entry.claudeRequests where index(request.timestamp) != nil {
+                requests.merge(request)
+            }
+            for byDay in entry.antigravitySteps.values {
+                let best = byDay.values.filter { index($0.ts) != nil }.max {
+                    $0.tokens == $1.tokens ? $0.ts > $1.ts : $0.tokens < $1.tokens
+                }
+                guard let best, let i = index(best.ts) else { continue }
+                days[i].antigravity = UsageNumbers.sum(days[i].antigravity, best.tokens)
+                days[i].observed = true
+            }
+        }
+        func finishFile(_ file: URL, committed: FileCache, current: FileCache) {
+            nextFiles[file.path] = committed
+            merge(current)
             publish()
             if Date().timeIntervalSince(lastCheckpoint) >= 10 {
                 lastCheckpoint = Date()
                 try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let checkpoint = oldFiles.merging(nextFiles) { _, new in new }
                 if let data = try? JSONEncoder().encode(Cache(files: checkpoint)) { try? data.write(to: indexURL, options: .atomic) }
-                if !hadSnapshot, let data = try? JSONEncoder().encode(UsageHistory(days: days)) { try? data.write(to: snapshotURL, options: .atomic) }
+                if !hadSnapshot, let data = try? JSONEncoder().encode(history()) { try? data.write(to: snapshotURL, options: .atomic) }
             }
         }
-        for file in files(".codex/sessions", matches: { $0.pathExtension == "jsonl" }) {
-          process(file) {
-            var previous = 0
-            return records(file, matching: ["event_msg"]) { row in
-                guard row["type"] as? String == "event_msg", let payload = row["payload"] as? [String: Any] else { return }
-                let ts = date(row)
-                if payload["type"] as? String == "token_count", let info = payload["info"] as? [String: Any],
-                   let total = info["total_token_usage"] as? [String: Any] {
-                    let current = UsageNumbers.sum(number(total["input_tokens"]), number(total["output_tokens"]))
-                    let delta = current >= previous ? current - previous : current
-                    previous = current
-                    if let ts, let i = index(ts), delta > 0 { days[i].codex = UsageNumbers.sum(days[i].codex, delta); days[i].observed = true }
-                } else if payload["type"] as? String == "user_message", payload["message"] is String, let ts, let i = index(ts) {
-                    days[i].prompts = UsageNumbers.sum(days[i].prompts, 1); days[i].observed = true
-                }
-            }
-          }
+        func process(_ file: URL, _ metadata: AccountingJSONL.Metadata,
+                     _ consume: (inout FileCache, Date, [String: Any]) -> Void) {
+            guard let scanned = AccountingJSONL.scan(file, metadata: metadata, old: oldFiles[file.path],
+                                                    from: start, now: now, includesNow: true,
+                                                    onFileRead: onFileRead, consume: consume) else { return }
+            finishFile(file, committed: scanned.committed, current: scanned.current)
         }
-        for file in files(".claude/projects", matches: { $0.pathExtension == "jsonl" }) {
-          process(file) {
-            return records(file, matching: ["\"user\"", "\"assistant\""]) { row in
-                guard let ts = date(row), let i = index(ts), let message = row["message"] as? [String: Any] else { return }
-                if row["type"] as? String == "user", !file.pathComponents.contains("subagents") {
-                    let blocks = message["content"] as? [[String: Any]]
-                    if blocks?.isEmpty != false || !(blocks?.allSatisfy { $0["type"] as? String == "tool_result" } ?? false) {
-                        days[i].prompts = UsageNumbers.sum(days[i].prompts, 1); days[i].observed = true
+
+        publish(force: true)
+        for (file, meta) in AccountingJSONL.files(in: home.appendingPathComponent(".codex/sessions"), modifiedSince: start) {
+            process(file, meta) { entry, ts, row in
+                let type = row["type"] as? String
+                guard let payload = row["payload"] as? [String: Any] else { return }
+                if let usage = entry.codexState.consume(type: type, payload: payload, cumulativeFallback: true),
+                   ts >= entry.coveredFrom {
+                    if let id = usage.responseID {
+                        entry.codexResponses.append(CodexResponse(id: id, ts: ts, tokens: usage.tokens))
+                    } else {
+                        record(usage.tokens, at: ts, in: &entry, field: \.codex)
                     }
                 }
-                guard row["type"] as? String == "assistant", let usage = message["usage"] as? [String: Any],
-                      let id = (row["requestId"] as? String) ?? (message["id"] as? String), !id.isEmpty else { return }
-                let count = UsageNumbers.sum(number(usage["input_tokens"]), number(usage["cache_creation_input_tokens"]), number(usage["cache_read_input_tokens"]), number(usage["output_tokens"]))
-                if count > (fileRequests[id]?.tokens ?? 0) { fileRequests[id] = Request(date: days[i].date, tokens: count) }
-            }
-          }
-        }
-        for file in files(".pi/agent/sessions", matches: { $0.pathExtension == "jsonl" }) {
-          process(file) {
-            return records(file, matching: ["\"message\""]) { row in
-                guard let ts = date(row), let i = index(ts), row["type"] as? String == "message", let m = row["message"] as? [String: Any] else { return }
-                if m["role"] as? String == "user" { days[i].prompts = UsageNumbers.sum(days[i].prompts, 1); days[i].observed = true }
-                if m["provider"] as? String == "deepseek", let usage = m["usage"] as? [String: Any] {
-                    let count = number(usage["totalTokens"]); days[i].deepseek = UsageNumbers.sum(days[i].deepseek, count); if count > 0 { days[i].observed = true }
+                if type == "event_msg", payload["type"] as? String == "user_message", payload["message"] is String {
+                    record(1, at: ts, in: &entry, field: \.prompts)
                 }
             }
-          }
+        }
+        for (file, meta) in AccountingJSONL.files(in: home.appendingPathComponent(".claude/projects"), modifiedSince: start) {
+            let child = file.pathComponents.contains("subagents")
+            process(file, meta) { entry, ts, row in
+                guard ts >= entry.coveredFrom, let message = row["message"] as? [String: Any] else { return }
+                switch row["type"] as? String {
+                case "user" where !child && !TodayStatsScanner.isToolResultOnly(message["content"]):
+                    record(1, at: ts, in: &entry, field: \.prompts)
+                case "assistant":
+                    if let request = ClaudeAccounting.Request(row: row, message: message, timestamp: ts), !request.ids.isEmpty {
+                        entry.claudeRequests.append(request)
+                    }
+                default: break
+                }
+            }
+        }
+        for (file, meta) in AccountingJSONL.files(in: home.appendingPathComponent(".pi/agent/sessions"), modifiedSince: start) {
+            process(file, meta) { entry, ts, row in
+                guard row["type"] as? String == "message", let message = row["message"] as? [String: Any] else { return }
+                if message["role"] as? String == "user" { record(1, at: ts, in: &entry, field: \.prompts) }
+                if message["provider"] as? String == "deepseek", let usage = message["usage"] as? [String: Any] {
+                    record(UsageNumbers.count(usage["totalTokens"]), at: ts, in: &entry, field: \.deepseek)
+                }
+            }
         }
         let versions = ["session.jsonl.zstd": 1, "session.v3.jsonl.zstd": 3, "session.v4.jsonl.zstd": 4]
-        var selected: [String: (URL, Int)] = [:]
-        for file in files(".dsh/sessions", matches: { versions[$0.lastPathComponent] != nil }) {
-            let key = file.deletingLastPathComponent().path, version = versions[file.lastPathComponent]!
-            if version > (selected[key]?.1 ?? 0) { selected[key] = (file, version) }
+        var selected: [String: (file: URL, meta: AccountingJSONL.Metadata, version: Int)] = [:]
+        let dshRoot = home.appendingPathComponent(".dsh/sessions")
+        for (file, meta) in AccountingJSONL.files(in: dshRoot, modifiedSince: start,
+                                                  matching: { versions[$0.lastPathComponent] != nil }) {
+            let key = file.deletingLastPathComponent().path
+            let version = versions[file.lastPathComponent]!
+            if version > (selected[key]?.version ?? 0) { selected[key] = (file, meta, version) }
         }
-        for (_, (file, _)) in selected {
-          process(file) {
-            guard let text = Zstd.decompress(file) else { return false }
-            var isDeepSeek = false
-            var usageByStep: [String: (Int, Int)] = [:]
-            records(text, matching: ["request/context", "request/header", "user/message", "assistant/message", "assistant/chunk"]) { row in
-                let type = row["type"] as? String ?? "", data = row["data"] as? [String: Any] ?? [:]
-                if type == "request/context" { isDeepSeek = ((data["model"] as? String ?? "") + (data["provider"] as? String ?? "")).lowercased().contains("deepseek") }
-                if type == "request/header", let header = data["header"] as? [String: Any], let config = header["config"] as? [String: Any], let model = config["model"] as? String { isDeepSeek = model.lowercased().contains("deepseek") }
-                guard let ts = date(row), let i = index(ts) else { return }
-                if type == "user/message" { days[i].prompts = UsageNumbers.sum(days[i].prompts, 1); days[i].observed = true }
-                guard isDeepSeek, let turn = data["turn"] as? Int, let step = data["step"] as? Int else { return }
-                let chunk = data["chunk"] as? [String: Any]
-                let usage = type == "assistant/message" ? data["usage"] as? [String: Any] : ((type == "assistant/chunk" && chunk?["type"] as? String == "usage") ? chunk?["usage"] as? [String: Any] : nil)
-                guard let usage else { return }
-                let count = UsageNumbers.sum(number(usage["inputTokens"]), number(usage["cacheReadTokens"]), number(usage["outputTokens"]))
-                let key = "\(turn):\(step)"
-                if count > (usageByStep[key]?.1 ?? 0) { usageByStep[key] = (i, count) }
+        for (file, meta, _) in selected.values {
+            let old = oldFiles[file.path]
+            let entry: FileCache
+            if let old, old.modified == meta.modified, old.size == meta.size, old.inode == meta.inode,
+               old.coveredFrom <= start, old.upperBound <= now, !old.hadFutureEntries || old.upperBound == now {
+                entry = old
+            } else {
+                onFileRead?(file)
+                guard let summary = PiUsage.dshSessionSummary(file: file), AccountingJSONL.Metadata(file) == meta else {
+                    if let old, old.upperBound <= now { finishFile(file, committed: old, current: old) }
+                    continue
+                }
+                var parsed = FileCache()
+                parsed.modified = meta.modified
+                parsed.size = meta.size
+                parsed.inode = meta.inode
+                parsed.coveredFrom = start
+                parsed.upperBound = now
+                parsed.hadFutureEntries = summary.latestTimestamp.map { $0 > now } ?? false
+                for step in summary.entries where step.ts <= now {
+                    record(step.total, at: step.ts, in: &parsed, field: \.deepseek)
+                }
+                for ts in summary.promptTimestamps where ts <= now {
+                    record(1, at: ts, in: &parsed, field: \.prompts)
+                }
+                entry = parsed
             }
-            for (_, value) in usageByStep { days[value.0].deepseek = UsageNumbers.sum(days[value.0].deepseek, value.1); if value.1 > 0 { days[value.0].observed = true } }
-            return true
-          }
+            finishFile(file, committed: entry, current: entry)
         }
         for file in antigravityTranscriptFiles(home: home, modifiedSince: start) {
-          process(file) {
-            var usageByStep: [Int: (Int, Int)] = [:]
-            var unindexedTokens: [(Int, Int)] = []
-            let success = records(file, matching: ["USER_INPUT", "PLANNER_RESPONSE"]) { row in
-                guard let ts = date(row), let i = index(ts) else { return }
-                let type = row["type"] as? String ?? ""
+            guard let meta = AccountingJSONL.Metadata(file) else { continue }
+            process(file, meta) { entry, ts, row in
+                guard ts >= entry.coveredFrom else { return }
+                let type = row["type"] as? String
                 if type == "USER_INPUT", row["source"] as? String == "USER_EXPLICIT" {
-                    days[i].prompts = UsageNumbers.sum(days[i].prompts, 1); days[i].observed = true
+                    record(1, at: ts, in: &entry, field: \.prompts)
                 } else if type == "PLANNER_RESPONSE" {
-                    let count = UsageNumbers.sum(number(row["input_tokens"]), number(row["cache_read_tokens"]), number(row["cache_write_tokens"]), number(row["output_tokens"]))
+                    let count = UsageNumbers.sum(UsageNumbers.count(row["input_tokens"]), UsageNumbers.count(row["cache_read_tokens"]),
+                                                 UsageNumbers.count(row["cache_write_tokens"]), UsageNumbers.count(row["output_tokens"]))
+                    guard count > 0 else { return }
                     if let step = (row["step_index"] as? NSNumber)?.intValue {
-                        if count > (usageByStep[step]?.1 ?? 0) { usageByStep[step] = (i, count) }
-                    } else if count > 0 {
-                        unindexedTokens.append((i, count))
+                        let day = calendar.startOfDay(for: ts)
+                        if count > (entry.antigravitySteps[step]?[day]?.tokens ?? 0) {
+                            entry.antigravitySteps[step, default: [:]][day] = AntigravityStep(ts: ts, tokens: count)
+                        }
+                    } else {
+                        record(count, at: ts, in: &entry, field: \.antigravity)
                     }
                 }
             }
-            for (_, value) in usageByStep { days[value.0].antigravity = UsageNumbers.sum(days[value.0].antigravity, value.1); if value.1 > 0 { days[value.0].observed = true } }
-            for value in unindexedTokens { days[value.0].antigravity = UsageNumbers.sum(days[value.0].antigravity, value.1); if value.1 > 0 { days[value.0].observed = true } }
-            return success
-          }
         }
         publish(force: true)
-        let history = UsageHistory(days: days)
+        let result = history()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(Cache(files: nextFiles)) { try? data.write(to: indexURL, options: .atomic) }
-        if let data = try? JSONEncoder().encode(history) { try? data.write(to: snapshotURL, options: .atomic) }
-        return history
+        if let data = try? JSONEncoder().encode(result) { try? data.write(to: snapshotURL, options: .atomic) }
+        return result
     }
 }

@@ -27,7 +27,10 @@ final class UsagePopoverModel: ObservableObject {
     @Published var providers: [Provider] = []
     @Published var deepSeekBalanceSpike: Double? = nil
     @Published var colabBalanceSpike: Double? = nil
-    @Published var speed = CodexSpeed.Snapshot()
+    @Published var speed = CodexSpeed.Snapshot() {
+        didSet { speedRows = speed.rows }
+    }
+    @Published private(set) var speedRows: [CodexSpeed.Snapshot.Row] = []
     @Published var speedCollapsible = false
     @Published var speedCollapsed = false
     var userExpandedSpeed = false
@@ -79,8 +82,10 @@ final class UsagePopoverModel: ObservableObject {
         deltas: [String: Double]? = nil,
         paces: [String: (dailyRate: Double, exhaustsIn: TimeInterval?, projectedAtReset: Double?)]? = nil,
         snapshots: [UsageSnapshot]? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        codexServerUsage: () -> CodexServerUsage.Snapshot? = StateStore.loadCodexServerUsage
     ) {
+        let snapshots = snapshots ?? StateStore.history()
         self.report = report
         self.updatedAt = updatedAt
         self.deepSeekBalanceSpike = TodayStatsScanner.deepSeekBalanceSpike(history: snapshots, now: now)
@@ -95,31 +100,21 @@ final class UsagePopoverModel: ObservableObject {
             switch p.id {
             case "codex":
                 headerPlan = CodexValue.displayPlanName(for: p.plan)
-                let serverUsage = StateStore.loadCodexServerUsage()
-                let windowStart = WeeklyWindow.start(id: p.id, resetAt: p.weekly?.resetAt)
-                let localUSD = todayStats?.codexCost(in: windowStart) ?? 0
+                let serverUsage = codexServerUsage()
+                let windowStart = WeeklyWindow.start(id: p.id, resetAt: p.weekly?.resetAt, history: snapshots)
                 let usedPct = p.weekly?.usedPercent ?? todayStats?.codexWindowPct
-                let raw = CodexServerUsage.codexExtrapolatedValue(
-                    serverUsage: serverUsage, windowStart: windowStart,
-                    usedPercent: usedPct, localUSD: localUSD
-                ).monthly
-                let localTokens = todayStats?.codexTokens(in: windowStart) ?? 0
-                let cloudTokens = serverUsage?.daysInWindow(windowStart).reduce(0) { UsageNumbers.sum($0, $1.cloud.total) } ?? 0
-                let wkTokens = CodexValue.weeklyLimitText(tokensSoFar: Double(UsageNumbers.sum(localTokens, cloudTokens)), pctSoFar: usedPct ?? 0)
-                let tokenSuffix = wkTokens.map { " · \($0)" } ?? ""
-                if let raw, let planPrice = CodexValue.planPriceMonthly(for: p.plan), planPrice > 0 {
-                    headerSuffix = String(format: "%.0f×", raw / planPrice) + tokenSuffix
-                } else if raw == nil {
-                    headerSuffix = wkTokens ?? "estimating"
-                } else {
-                    headerSuffix = wkTokens
-                }
+                headerSuffix = CodexServerUsage.codexHeaderValuation(
+                    serverUsage: serverUsage, todayStats: todayStats, windowStart: windowStart,
+                    usedPercent: usedPct, plan: p.plan, now: now, history: snapshots
+                ).suffix
             case "claude":
-                let boundary = WeeklyWindow.start(id: "claude", resetAt: p.weekly?.resetAt)
-                let wkTokens = ClaudeValue.weeklyLimitText(stats: todayStats, boundary: boundary, usedPercent: p.weekly?.usedPercent)
+                let boundary = WeeklyWindow.start(id: "claude", resetAt: p.weekly?.resetAt, history: snapshots)
+                let wkTokens = ClaudeValue.weeklyLimitText(
+                    stats: todayStats, boundary: boundary, usedPercent: p.weekly?.usedPercent, history: snapshots
+                )
                 let tokenSuffix = wkTokens.map { " · \($0)" } ?? ""
                 if let monthly = ClaudeValue.monthlyValue(stats: todayStats,
-                    boundary: boundary, usedPercent: p.weekly?.usedPercent),
+                    boundary: boundary, usedPercent: p.weekly?.usedPercent, history: snapshots),
                    let planPrice = ClaudeValue.planPriceMonthly(for: p.plan), planPrice > 0 {
                     headerSuffix = String(format: "%.0f×", monthly / planPrice) + tokenSuffix
                 } else {
@@ -348,10 +343,10 @@ struct UsagePopoverView: View {
             }
             if !model.speedCollapsed {
                 speedLine("Model", "TTFT", "Output · tok/s", "Cache", header: true)
-                if model.speed.rows.isEmpty {
+                if model.speedRows.isEmpty {
                     Text("No timing samples in the last 4h").foregroundColor(.secondary).font(.system(size: 12))
                 }
-                ForEach(model.speed.rows, id: \.name) { row in
+                ForEach(model.speedRows, id: \.name) { row in
                     speedLine(row.name,
                         row.ttft.map { String(format: "%.1fs", $0) } ?? "—",
                         row.tps.map { String(format: row.includesWait ? "~%.0f" : "%.0f", $0) } ?? "—",

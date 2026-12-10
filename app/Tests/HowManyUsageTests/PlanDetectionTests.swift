@@ -87,6 +87,10 @@ struct PlanDetectionTests {
         #expect(windows.fiveHour?.usedPercent == 19)
         #expect(windows.weekly?.kind == "weekly")
         #expect(windows.weekly?.usedPercent == 3)
+
+        let reverseOrder = Providers.codexWindows(primary: secondary, secondary: primary)
+        #expect(reverseOrder.fiveHour?.usedPercent == 19)
+        #expect(reverseOrder.weekly?.usedPercent == 3)
     }
 
     @Test func testCodexWindowsKeepLegacyFallbackWhenDurationIsMissing() {
@@ -96,6 +100,137 @@ struct PlanDetectionTests {
         let windows = Providers.codexWindows(primary: primary, secondary: secondary)
         #expect(windows.weekly?.usedPercent == 22)
         #expect(windows.fiveHour?.usedPercent == 3)
+    }
+
+    @Test func testCodexWindowsUseLimitWindowSecondsEvenNearReset() {
+        let resetSoon = Date().addingTimeInterval(4 * 3600).timeIntervalSince1970
+        let singleWeekly: [String: Any] = [
+            "limit_window_seconds": 604_800,
+            "used_percent": 81,
+            "reset_at": resetSoon,
+        ]
+        let single = Providers.codexWindows(primary: singleWeekly, secondary: nil)
+        #expect(single.weekly?.kind == "weekly")
+        #expect(single.weekly?.usedPercent == 81)
+        #expect(single.fiveHour == nil)
+
+        let shortSlot: [String: Any] = [
+            "limit_window_seconds": 18_000,
+            "used_percent": 15,
+            "reset_at": Date().addingTimeInterval(2 * 3600).timeIntervalSince1970,
+        ]
+        let swapped = Providers.codexWindows(primary: shortSlot, secondary: singleWeekly)
+        #expect(swapped.weekly?.kind == "weekly")
+        #expect(swapped.weekly?.usedPercent == 81)
+        #expect(swapped.fiveHour?.kind == "fiveHour")
+        #expect(swapped.fiveHour?.usedPercent == 15)
+
+        let normalOrder = Providers.codexWindows(primary: singleWeekly, secondary: shortSlot)
+        #expect(normalOrder.weekly?.kind == "weekly")
+        #expect(normalOrder.weekly?.usedPercent == 81)
+        #expect(normalOrder.fiveHour?.kind == "fiveHour")
+        #expect(normalOrder.fiveHour?.usedPercent == 15)
+
+        let unknownDuration: [String: Any] = [
+            "limit_window_seconds": 86_400,
+            "used_percent": 50,
+            "reset_at": resetSoon,
+        ]
+        let unrecognized = Providers.codexWindows(primary: unknownDuration, secondary: nil)
+        #expect(unrecognized.weekly == nil && unrecognized.fiveHour == nil)
+
+        let withWeekly = Providers.codexWindows(primary: singleWeekly, secondary: unknownDuration)
+        #expect(withWeekly.weekly?.usedPercent == 81)
+        #expect(withWeekly.fiveHour == nil)
+    }
+
+    @Test func testCodexExplicitFiveHourWinsOverNearResetInEitherOrder() {
+        let inferred: [String: Any] = [
+            "reset_at": Date().addingTimeInterval(2 * 3600).timeIntervalSince1970,
+            "used_percent": 73,
+        ]
+        let explicit: [String: Any] = ["limit_window_seconds": 18_000, "used_percent": 15]
+
+        for (primary, secondary) in [(inferred, explicit), (explicit, inferred)] {
+            let windows = Providers.codexWindows(primary: primary, secondary: secondary)
+            #expect(windows.fiveHour?.usedPercent == 15)
+            #expect(windows.weekly == nil)
+        }
+
+        let inferredOnly = Providers.codexWindows(primary: inferred, secondary: nil)
+        #expect(inferredOnly.fiveHour?.usedPercent == 73)
+        #expect(inferredOnly.weekly == nil)
+
+        let withUnknown = Providers.codexWindows(primary: explicit, secondary: ["used_percent": 22])
+        #expect(withUnknown.fiveHour?.usedPercent == 15)
+        #expect(withUnknown.weekly?.usedPercent == 22)
+    }
+
+    @Test func testCodexConflictingExplicitDurationsDoNotFillEitherSlot() {
+        let conflicting: [String: Any] = [
+            "limit_window_seconds": 18_000,
+            "window_minutes": 10_080,
+            "used_percent": 39,
+        ]
+        let windows = Providers.codexWindows(primary: nil, secondary: conflicting)
+        #expect(windows.weekly == nil && windows.fiveHour == nil)
+    }
+
+    @Test func testRepairMisclassifiedCodexWeeklyRestoresSnapshotsIdempotently() {
+        let weeklyResetEpoch = 1_796_908_571.0
+        let weeklyReset = String(weeklyResetEpoch)
+        let otherReset = String(weeklyResetEpoch + 3600)
+
+        let genuineWeekly = UsageSnapshot(
+            ts: Date(timeIntervalSince1970: weeklyResetEpoch - 13 * 3600),
+            codexWeekly: 54,
+            codexWeeklyReset: weeklyReset,
+            codex5h: nil,
+            codex5hReset: nil,
+            claudeWeekly: nil, claudeWeeklyReset: nil, claude5h: nil, claude5hReset: nil,
+            dsBalance: nil, dsTodayTokens: nil
+        )
+        let misclassified = UsageSnapshot(
+            ts: Date(timeIntervalSince1970: weeklyResetEpoch - 5 * 3600),
+            codexWeekly: nil,
+            codexWeeklyReset: nil,
+            codex5h: 80,
+            codex5hReset: weeklyReset,
+            claudeWeekly: nil, claudeWeeklyReset: nil, claude5h: nil, claude5hReset: nil,
+            dsBalance: nil, dsTodayTokens: nil
+        )
+        let dualWindow = UsageSnapshot(
+            ts: Date(timeIntervalSince1970: weeklyResetEpoch - 4 * 3600),
+            codexWeekly: 80,
+            codexWeeklyReset: weeklyReset,
+            codex5h: 12,
+            codex5hReset: otherReset,
+            claudeWeekly: nil, claudeWeeklyReset: nil, claude5h: nil, claude5hReset: nil,
+            dsBalance: nil, dsTodayTokens: nil
+        )
+        let unrelated5h = UsageSnapshot(
+            ts: Date(timeIntervalSince1970: weeklyResetEpoch - 3 * 3600),
+            codexWeekly: nil,
+            codexWeeklyReset: nil,
+            codex5h: 25,
+            codex5hReset: otherReset,
+            claudeWeekly: nil, claudeWeeklyReset: nil, claude5h: nil, claude5hReset: nil,
+            dsBalance: nil, dsTodayTokens: nil
+        )
+
+        let first = StateStore.repairMisclassifiedCodexWeekly([genuineWeekly, misclassified, dualWindow, unrelated5h])
+        #expect(first.changed)
+        #expect(first.snapshots[1].codexWeekly == 80)
+        #expect(first.snapshots[1].codexWeeklyReset == weeklyReset)
+        #expect(first.snapshots[1].codex5h == nil)
+        #expect(first.snapshots[1].codex5hReset == nil)
+        #expect(first.snapshots[2].codexWeekly == 80)
+        #expect(first.snapshots[2].codex5h == 12)
+        #expect(first.snapshots[3].codexWeekly == nil)
+        #expect(first.snapshots[3].codex5h == 25)
+
+        let second = StateStore.repairMisclassifiedCodexWeekly(first.snapshots)
+        #expect(!second.changed)
     }
 
     @Test func testTodayDeltaCreatesAQuietBarGap() {

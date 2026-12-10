@@ -84,13 +84,17 @@ enum PiUsage {
         return result
     }
 
-    static func todayCostFromBalance(current: Double, now: Date = Date()) -> WalletSpend? {
+    static func todayCostFromBalance(
+        current: Double, currency: String = "CNY", now: Date = Date(), history: [UsageSnapshot]? = nil
+    ) -> WalletSpend? {
         var cst = Calendar(identifier: .gregorian)
         cst.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
-        let history = StateStore.history().compactMap { row -> (ts: Date, balance: Double)? in
-            row.dsBalance.map { (row.ts, $0) }
+        let currency = currency.uppercased()
+        let samples = (history ?? StateStore.history()).compactMap { row -> (ts: Date, balance: Double)? in
+            guard (row.dsBalanceCurrency ?? "CNY").uppercased() == currency else { return nil }
+            return row.dsBalance.map { (row.ts, $0) }
         }
-        return walletSpend(samples: history + [(now, current)], start: cst.startOfDay(for: now), end: now)
+        return walletSpend(samples: samples + [(now, current)], start: cst.startOfDay(for: now), end: now)
     }
 
     private static let colabLogLock = NSLock()
@@ -168,13 +172,35 @@ enum PiUsage {
     private static let piCacheLock = NSLock()
     private static var piFileCache: [String: CachedFileUsage] = [:]
     private static let dshCacheLock = NSLock()
-    private static var dshFileCache: [String: CachedFileUsage] = [:]
+    private static var dshFileCache: [String: (metadata: AccountingJSONL.Metadata, entries: [DshEntry])] = [:]
+
+    private static func canonicalPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func cachedSessionPaths(home: URL) -> Set<String> {
+        let prefix = canonicalPath(home) + "/"
+        piCacheLock.lock()
+        let piPaths = piFileCache.keys.filter { $0.hasPrefix(prefix) }
+        piCacheLock.unlock()
+        dshCacheLock.lock()
+        let dshPaths = dshFileCache.keys.filter { $0.hasPrefix(prefix) }
+        dshCacheLock.unlock()
+        return Set(piPaths + dshPaths)
+    }
 
     /// pi: ~/.pi/agent/sessions/<project>/<ts>_<id>.jsonl
     /// Usage lines: message.provider == "deepseek", usage.totalTokens / input / output,
     /// usage.cost.total (USD).
     private static func scanPi(home: URL, startOfToday: Date, cutoff: Date, now: Date) -> (input: Int, output: Int, total: Int, costUSD: Double) {
         let sessionsDir = home.appendingPathComponent(".pi/agent/sessions")
+        let homePrefix = canonicalPath(home) + "/"
+        var retainedPaths = Set<String>()
+        defer {
+            piCacheLock.lock()
+            piFileCache = piFileCache.filter { !$0.key.hasPrefix(homePrefix) || retainedPaths.contains($0.key) }
+            piCacheLock.unlock()
+        }
         var input = 0
         var output = 0
         var total = 0
@@ -202,8 +228,10 @@ enum PiUsage {
                     mtime >= cutoff
                 else { continue }
 
+                let path = canonicalPath(file)
+                retainedPaths.insert(path)
                 piCacheLock.lock()
-                let cached = piFileCache[file.path]
+                let cached = piFileCache[path]
                 piCacheLock.unlock()
 
                 let entries: [(ts: Date, input: Int, output: Int, total: Int, costUSD: Double)]
@@ -234,7 +262,7 @@ enum PiUsage {
                     }
                     entries = parsed
                     piCacheLock.lock()
-                    piFileCache[file.path] = CachedFileUsage(modified: mtime, size: size, entries: entries)
+                    piFileCache[path] = CachedFileUsage(modified: mtime, size: size, entries: entries)
                     piCacheLock.unlock()
                 }
 
@@ -251,11 +279,13 @@ enum PiUsage {
         return (input, output, total, costUSD)
     }
 
+    typealias DshEntry = (ts: Date, input: Int, output: Int, total: Int, costUSD: Double)
+    typealias DshSessionSummary = (entries: [DshEntry], promptTimestamps: [Date], latestTimestamp: Date?)
+
     /// DSH v1/v3/v4 may carry the same usage in a stream chunk and a final
-    /// assistant message. Count one completed usage per turn/step, independently
-    /// of whether the transcript has the timestamps needed for a speed estimate.
-    private static func dshEntries(_ text: String) -> [(ts: Date, input: Int, output: Int, total: Int, costUSD: Double)] {
-        struct Step {
+    /// assistant message. Count one completed usage per turn/step.
+    private struct DshSessionParser {
+        private struct Step {
             let input: Int
             let output: Int
             let cached: Int
@@ -263,15 +293,28 @@ enum PiUsage {
             let model: String
             let ts: Date
         }
-        var model: String? = "deepseek-v4-flash" // Legacy DSH default, before request/header existed.
-        var steps: [String: Step] = [:]
-        var unindexed: [Step] = []
-        for line in text.split(separator: "\n") {
-            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let type = row["type"] as? String, let data = row["data"] as? [String: Any] else { continue }
-            if type == "request/context", let name = data["model"] as? String {
-                let provider = data["provider"] as? String ?? ""
-                model = (name + provider).lowercased().contains("deepseek") ? name : nil
+        private var model: String? = "deepseek-v4-flash" // Legacy DSH default, before request/header existed.
+        private var steps: [String: Step] = [:]
+        private var unindexed: [Step] = []
+        private var promptTimestamps: [Date] = []
+        private var latestTimestamp: Date?
+
+        mutating func consume(_ line: String) {
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return }
+            let timestamp = TodayStatsScanner.entryDate(row)
+            if let timestamp, latestTimestamp.map({ timestamp > $0 }) ?? true {
+                latestTimestamp = timestamp
+            }
+            let type = row["type"] as? String
+            let data = row["data"] as? [String: Any] ?? [:]
+            if type == "user/message", let timestamp { promptTimestamps.append(timestamp) }
+            if type == "request/context" {
+                let name = data["model"] as? String
+                let provider = data["provider"] as? String
+                if name != nil || provider != nil {
+                    let isDeepSeek = [name, provider].compactMap { $0 }.contains { $0.lowercased().contains("deepseek") }
+                    model = isDeepSeek ? (name ?? "deepseek-v4-flash") : nil
+                }
             }
             if type == "request/header", let header = data["header"] as? [String: Any],
                let config = header["config"] as? [String: Any], let name = config["model"] as? String {
@@ -281,9 +324,8 @@ enum PiUsage {
             if type == "assistant/message" { usage = data["usage"] as? [String: Any] }
             else if type == "assistant/chunk", let chunk = data["chunk"] as? [String: Any],
                     chunk["type"] as? String == "usage" { usage = chunk["usage"] as? [String: Any] }
-            else { continue }
-            guard let usage, let model, let ms = UsageNumbers.finite(row["time"]),
-                  let timestamp = UsageNumbers.date(epoch: ms / 1000) else { continue }
+            else { return }
+            guard let usage, let model, let timestamp else { return }
             let input = UsageNumbers.count(usage["inputTokens"])
             let output = UsageNumbers.count(usage["outputTokens"])
             let cached = UsageNumbers.count(usage["cacheReadTokens"])
@@ -298,17 +340,34 @@ enum PiUsage {
                 unindexed.append(step) // Legacy logs have one usage chunk per request.
             }
         }
-        return (Array(steps.values) + unindexed).map { step in
-            let price = modelPrices[step.model] ?? modelPrices["deepseek-v4-flash"]!
-            let cost = (Double(step.input) * price.input + Double(step.output) * price.output
-                + Double(step.cached) * price.cacheRead) / 1e6
-            return (ts: step.ts, input: step.input, output: step.output, total: step.total, costUSD: cost)
+        func summary() -> DshSessionSummary {
+            let entries = (Array(steps.values) + unindexed).map { step in
+                let price = modelPrices[step.model] ?? modelPrices["deepseek-v4-flash"]!
+                let cost = (Double(step.input) * price.input + Double(step.output) * price.output
+                    + Double(step.cached) * price.cacheRead) / 1e6
+                return (ts: step.ts, input: step.input, output: step.output, total: step.total, costUSD: cost)
+            }
+            return (entries, promptTimestamps, latestTimestamp)
         }
+    }
+
+    static func dshSessionSummary(_ text: String) -> DshSessionSummary {
+        var parser = DshSessionParser()
+        for line in text.utf8.split(separator: 10) {
+            parser.consume(String(decoding: line, as: UTF8.self))
+        }
+        return parser.summary()
+    }
+
+    static func dshSessionSummary(file: URL) -> DshSessionSummary? {
+        var parser = DshSessionParser()
+        guard Zstd.streamLines(file, handle: { parser.consume($0) }) else { return nil }
+        return parser.summary()
     }
 
     static func dshUsage(_ text: String, start: Date, end: Date) -> (input: Int, output: Int, total: Int, costUSD: Double) {
         var result = (input: 0, output: 0, total: 0, costUSD: 0.0)
-        for step in dshEntries(text) where step.ts >= start && step.ts <= end {
+        for step in dshSessionSummary(text).entries where step.ts >= start && step.ts <= end {
             result.input = UsageNumbers.sum(result.input, step.input)
             result.output = UsageNumbers.sum(result.output, step.output)
             result.total = UsageNumbers.sum(result.total, step.total)
@@ -319,36 +378,39 @@ enum PiUsage {
 
     private static func scanDsh(home: URL, startOfToday: Date, cutoff: Date, now: Date) -> (input: Int, output: Int, total: Int, costUSD: Double) {
         let base = home.appendingPathComponent(".dsh/sessions")
-        guard let files = FileManager.default.enumerator(at: base,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
-            return (0, 0, 0, 0)
+        let homePrefix = canonicalPath(home) + "/"
+        var retainedPaths = Set<String>()
+        defer {
+            dshCacheLock.lock()
+            dshFileCache = dshFileCache.filter { !$0.key.hasPrefix(homePrefix) || retainedPaths.contains($0.key) }
+            dshCacheLock.unlock()
         }
         let versions = ["session.jsonl.zstd": 1, "session.v3.jsonl.zstd": 3, "session.v4.jsonl.zstd": 4]
-        var selected: [String: (url: URL, version: Int, modified: Date, size: Int)] = [:]
-        for case let file as URL in files {
-            guard let version = versions[file.lastPathComponent],
-                  let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  let modified = values.contentModificationDate,
-                  let size = values.fileSize,
-                  modified >= cutoff else { continue }
+        var selected: [String: (url: URL, version: Int, metadata: AccountingJSONL.Metadata)] = [:]
+        for (file, metadata) in AccountingJSONL.files(in: base, modifiedSince: cutoff,
+                                                     matching: { versions[$0.lastPathComponent] != nil }) {
+            let version = versions[file.lastPathComponent]!
             let key = file.deletingLastPathComponent().path
-            if version > (selected[key]?.version ?? 0) { selected[key] = (file, version, modified, size) }
+            if version > (selected[key]?.version ?? 0) { selected[key] = (file, version, metadata) }
         }
         var result = (input: 0, output: 0, total: 0, costUSD: 0.0)
+        retainedPaths = Set(selected.values.map { canonicalPath($0.url) })
         for file in selected.values {
+            let path = canonicalPath(file.url)
             dshCacheLock.lock()
-            let cached = dshFileCache[file.url.path]
+            let cached = dshFileCache[path]
             dshCacheLock.unlock()
 
-            let entries: [(ts: Date, input: Int, output: Int, total: Int, costUSD: Double)]
-            if let cached, cached.modified == file.modified && cached.size == file.size {
-                entries = cached.entries
-            } else {
-                guard let text = Zstd.decompress(file.url) else { continue }
-                entries = dshEntries(text)
+            let entries: [DshEntry]
+            if cached?.metadata != file.metadata, let summary = dshSessionSummary(file: file.url),
+               AccountingJSONL.Metadata(file.url) == file.metadata {
+                entries = summary.entries
                 dshCacheLock.lock()
-                dshFileCache[file.url.path] = CachedFileUsage(modified: file.modified, size: file.size, entries: entries)
+                dshFileCache[path] = (file.metadata, entries)
                 dshCacheLock.unlock()
+            } else {
+                guard let cached else { continue }
+                entries = cached.entries
             }
 
             for step in entries where step.ts >= startOfToday && step.ts <= now {

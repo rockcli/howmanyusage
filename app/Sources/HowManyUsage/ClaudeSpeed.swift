@@ -2,8 +2,10 @@ import Foundation
 
 /// Only locally observed statusline deltas. No API requests or transcript byte estimates.
 enum ClaudeSpeed {
-    static func samples(root: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/howmanyusage/claude-speed"), now: Date) -> [CodexSpeed.Sample] {
+    static let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/howmanyusage/claude-speed")
+
+    static func samples(root: URL = defaultRoot, now: Date) -> [CodexSpeed.Sample] {
         guard let files = try? FileManager.default.contentsOfDirectory(at: root,
             includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
         return files.filter { $0.pathExtension == "json" }.flatMap { file -> [CodexSpeed.Sample] in
@@ -13,6 +15,7 @@ enum ClaudeSpeed {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rows = object["samples"] as? [[String: Any]] else { return [] }
             return rows.compactMap { row in
+                // The statusline observer samples deltas within this window on the same response.
                 guard let id = row["id"] as? String, let model = row["model"] as? String,
                       model.hasPrefix("claude-"), let tokens = row["tokens"] as? Int, tokens > 0,
                       let seconds = row["seconds"] as? Double, (0.5...2).contains(seconds),

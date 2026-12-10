@@ -239,6 +239,62 @@ struct CodexSpeedTests {
         #expect(row.cachePercent == 95)
     }
 
+    @Test func scannerDeduplicatesCompletionWaitsAcrossRolloutCopiesAndDerivedTurns() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("sessions")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let now = Date()
+        let base = floor(now.timeIntervalSince1970) - 30
+        let model = "gpt-6.1-sol"
+
+        func context(turn: String) -> [[String: Any]] {
+            [record(base, "event_msg", ["type": "task_started", "turn_id": turn]),
+             record(base, "turn_context", ["turn_id": turn, "model": model])]
+        }
+        func completion(turn: String?, waitMS: Int) -> [[String: Any]] {
+            var payload: [String: Any] = ["type": "task_complete", "time_to_first_token_ms": waitMS]
+            if let turn { payload["turn_id"] = turn }
+            let records = turn.map { context(turn: $0) } ?? [record(base, "turn_context", ["model": model])]
+            return records + [record(base + 15, "event_msg", payload)]
+        }
+        func write(_ records: [[String: Any]], to name: String) throws {
+            var data = Data()
+            for entry in records {
+                data.append(try JSONSerialization.data(withJSONObject: entry))
+                data.append(10)
+            }
+            try data.write(to: folder.appendingPathComponent(name))
+        }
+
+        try write(context(turn: "derived") + [
+            record(base + 4, "event_msg", ["type": "item_completed", "turn_id": "derived",
+                "item": ["type": "AgentMessage"], "started_at_ms": (base + 1) * 1000,
+                "completed_at_ms": (base + 4) * 1000]),
+            record(base + 4, "response_item", ["type": "message", "role": "assistant"]),
+            record(base + 5, "token_usage_record", ["response_id": "resp", "turn_id": "derived",
+                "usage": ["output_tokens": 100]]),
+        ], to: "derived.jsonl")
+        try write(completion(turn: "derived", waitMS: 12_000), to: "completion-only.jsonl")
+        try write(completion(turn: "short", waitMS: 3_000), to: "short.jsonl")
+        try write(completion(turn: "long", waitMS: 9_000) + completion(turn: nil, waitMS: 5_000),
+                  to: "original.jsonl")
+
+        let scanner = CodexSpeedScanner(home: root)
+        let original = try #require(scanner.scan(now: now).rows.first)
+        #expect(original.waitCount == 4)
+        #expect(original.ttft == 4)
+
+        try fm.copyItem(at: folder.appendingPathComponent("original.jsonl"),
+                        to: folder.appendingPathComponent("copy.jsonl"))
+        let snapshot = scanner.scan(now: now.addingTimeInterval(16))
+        let copied = try #require(snapshot.rows.first)
+        #expect(snapshot.completionFirstTokens.map(\.seconds).sorted() == [3, 5, 9])
+        #expect(copied.waitCount == original.waitCount)
+        #expect(copied.ttft == original.ttft)
+    }
+
     @Test func ttftUsesMedianToResistRetryOutliers() throws {
         let now = Date()
         let samples = [2.0, 3.0, 150.0].enumerated().map { idx, wait in

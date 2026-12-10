@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 /// Server-side (ChatGPT backend) usage attribution for the Codex weekly quota.
@@ -46,13 +48,13 @@ enum CodexServerUsage {
         var cached = 0
         var output = 0
 
-        var total: Int { uncached + cached + output }
+        var total: Int { UsageNumbers.sum(uncached, cached, output) }
         static let zero = TokenCounts()
 
         static func + (lhs: TokenCounts, rhs: TokenCounts) -> TokenCounts {
-            TokenCounts(uncached: lhs.uncached + rhs.uncached,
-                        cached: lhs.cached + rhs.cached,
-                        output: lhs.output + rhs.output)
+            TokenCounts(uncached: UsageNumbers.sum(lhs.uncached, rhs.uncached),
+                        cached: UsageNumbers.sum(lhs.cached, rhs.cached),
+                        output: UsageNumbers.sum(lhs.output, rhs.output))
         }
 
         /// API-equivalent USD at the given standard rates.
@@ -92,100 +94,114 @@ enum CodexServerUsage {
         var localQuotaPct: Double? = nil
         var notes: [String] = []
 
-        var localTokens: Int { days.reduce(0) { $0 + $1.local.total } }
-        var cloudTokens: Int { days.reduce(0) { $0 + $1.cloud.total } }
-        var totalTokens: Int { days.reduce(0) { $0 + $1.total.total } }
+        var localTokens: Int { days.reduce(0) { UsageNumbers.sum($0, $1.local.total) } }
+        var cloudTokens: Int { days.reduce(0) { UsageNumbers.sum($0, $1.cloud.total) } }
+        var totalTokens: Int { days.reduce(0) { UsageNumbers.sum($0, $1.total.total) } }
 
-        /// Cloud (Dots/Work) usage as API-equivalent USD, priced at `pricing`.
-        ///
-        /// The cloud model mix is not observable from this machine (the server's per-model
-        /// detail lags and the per-conversation USD route is not available on this plan),
-        /// so cloud tokens are priced at the GPT-6.1 Sol standard rates, which is the
-        /// basis the account owner chose for Dot work.
         static func initialWeeklyPercent(windowStart: Date?, history: [UsageSnapshot]? = nil) -> Double? {
-            guard let windowStart, windowStart.timeIntervalSince1970.isFinite else { return nil }
-            let samples = history ?? StateStore.history()
-            return samples.first(where: {
-                abs($0.ts.timeIntervalSince(windowStart)) < 1
-                    && $0.codexWeekly.map { $0.isFinite && (0...100).contains($0) } == true
-            })?.codexWeekly
+            WeeklyWindow.initialPercent(id: "codex", windowStart: windowStart, history: history)
         }
 
         static func observedWeeklyPercent(windowStart: Date?, usedPercent: Double?,
                                           history: [UsageSnapshot]? = nil) -> Double? {
-            guard let usedPercent, usedPercent.isFinite, (0...100).contains(usedPercent) else { return nil }
-            guard let initial = initialWeeklyPercent(windowStart: windowStart, history: history) else {
-                return usedPercent
-            }
-            return max(0, usedPercent - initial)
+            WeeklyWindow.observedPercent(
+                id: "codex", windowStart: windowStart, usedPercent: usedPercent, history: history
+            )
         }
 
-        /// Cloud (Dots/Work) usage as API-equivalent USD paired with the quota delta
-        /// covered by `[windowStart, now]` so callers never divide incremental spend
-        /// by cumulative pre-boundary percentage.
-        func cloudValuation(windowStart: Date?, using pricing: CodexValue.Pricing, now: Date = Date(),
-                            usedPercent: Double? = nil, localUSD: Double = 0,
-                            history: [UsageSnapshot]? = nil) -> (cloudUSD: Double, pctSoFar: Double?)? {
+        private struct CloudDay {
+            let row: Day?
+            let overlap: TimeInterval
+            let observedFraction: Double
+            let unobservedOverlap: TimeInterval
+        }
+
+        private func cloudWindow(
+            windowStart: Date?, now: Date
+        ) -> (today: Date, rows: [(Date, Day)], slices: [CloudDay])? {
             guard let windowStart, windowStart.timeIntervalSince1970.isFinite,
                   now.timeIntervalSince1970.isFinite, windowStart < now else { return nil }
             var utc = Calendar(identifier: .gregorian)
             utc.timeZone = TimeZone(secondsFromGMT: 0)!
             var day = utc.startOfDay(for: windowStart)
-            // Apply the weekly bound before either estimation path.
-            guard now.timeIntervalSince(day) <= 8 * 86400 else { return nil }
+            guard day <= windowStart, now.timeIntervalSince(day) <= 8 * 86_400 else { return nil }
             let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyy-MM-dd"
             formatter.timeZone = utc.timeZone
             let rows = days.compactMap { row -> (Date, Day)? in
                 guard let date = formatter.date(from: row.date), date <= now else { return nil }
                 return (date, row)
             }.sorted { $0.0 < $1.0 }
-            guard !rows.isEmpty else { return nil }
-            let today = utc.startOfDay(for: now)
+            let observedThrough = min(fetchedAt, now)
+            var slices: [CloudDay] = []
+            while day < now {
+                let next = day.addingTimeInterval(86_400)
+                let start = max(day, windowStart)
+                let overlap = min(next, now).timeIntervalSince(start)
+                let observedEnd = min(next, observedThrough)
+                let observedOverlap = max(0, observedEnd.timeIntervalSince(start))
+                let observedCovered = max(1, observedEnd.timeIntervalSince(day))
+                slices.append(CloudDay(row: rows.first(where: { $0.0 == day })?.1,
+                                       overlap: overlap, observedFraction: observedOverlap / observedCovered,
+                                       unobservedOverlap: max(0, overlap - observedOverlap)))
+                day = next
+            }
+            return (utc.startOfDay(for: now), rows, slices)
+        }
+
+        /// Observed cloud tokens, prorated over the same UTC intervals as observed USD.
+        func cloudTokensInWindow(windowStart: Date?, now: Date = Date()) -> Double? {
+            guard let window = cloudWindow(windowStart: windowStart, now: now) else { return nil }
+            return window.slices.reduce(0.0) { total, slice in
+                total + Double(slice.row?.cloud.total ?? 0) * slice.observedFraction
+            }
+        }
+
+        /// Cloud (Dots/Work) usage as API-equivalent USD paired with the quota delta
+        /// covered by `[windowStart, now]`.
+        func cloudValuation(windowStart: Date?, using pricing: CodexValue.Pricing, now: Date = Date(),
+                            usedPercent: Double? = nil, localUSD: Double = 0,
+                            history: [UsageSnapshot]? = nil) -> (cloudUSD: Double, pctSoFar: Double?)? {
+            guard let window = cloudWindow(windowStart: windowStart, now: now) else { return nil }
+            let observed = window.slices.compactMap { slice in
+                slice.row.map { $0.cloud.usd(using: pricing) * slice.observedFraction }
+            }
+            let observedUSD = observed.reduce(0, +)
             let samples = history ?? StateStore.history()
-            let initial = Self.initialWeeklyPercent(windowStart: windowStart, history: samples)
             let deltaPct = Self.observedWeeklyPercent(windowStart: windowStart, usedPercent: usedPercent, history: samples)
-            let reference = Array(rows.filter { $0.0 < today }.suffix(3))
+            let lookback: TimeInterval = 14 * 86_400
+            if fetchedAt <= now, now.timeIntervalSince(fetchedAt) > lookback {
+                return observed.isEmpty ? nil : (observedUSD, deltaPct)
+            }
+
+            let earliestReference = window.today.addingTimeInterval(-lookback)
+            let observedThrough = min(fetchedAt, now)
+            let reference = window.rows.filter {
+                $0.0 >= earliestReference && $0.0 < window.today && $0.0.addingTimeInterval(86_400) <= observedThrough
+            }.suffix(3)
             let hasRecentCloud = reference.contains { $0.1.cloud.total > 0 }
             // When today's backend tokens are missing and recent days had cloud activity,
             // calibrate against the most recent fully observed, reset-free cloud day.
             // Skip calibration when recent days have zero cloud usage so stale prior-plan
             // days cannot invent phantom cloud spend after switching plans or stopping cloud use.
-            var calibrated: Double?
-            if hasRecentCloud, !rows.contains(where: { $0.0 == today }), let usedPercent,
-               usedPercent.isFinite, (0...100).contains(usedPercent),
+            if hasRecentCloud, !window.rows.contains(where: { $0.0 == window.today }),
+               let usedPercent = UsageNumbers.percent(usedPercent), let deltaPct,
                localUSD.isFinite, localUSD >= 0,
-               let initial, usedPercent >= initial,
+               let initial = Self.initialWeeklyPercent(windowStart: windowStart, history: samples),
+               usedPercent >= initial,
                let rate = quotaValueRate(using: pricing, history: samples, now: now, windowStart: windowStart) {
-                let estimate = rate * (usedPercent - initial) - localUSD
-                if estimate.isFinite { calibrated = max(0, estimate) }
+                let estimate = rate * deltaPct - localUSD
+                if estimate.isFinite { return (max(observedUSD, estimate), deltaPct) }
             }
-            let dailyAverage = reference.isEmpty ? nil
-                : reference.reduce(0.0) { $0 + $1.1.cloud.usd(using: pricing) } / Double(reference.count)
-            var total = 0.0
-            var observed = 0.0
-            while day < now {
-                let next = day.addingTimeInterval(86400)
-                let overlap = min(next, now).timeIntervalSince(max(day, windowStart))
-                if let row = rows.first(where: { $0.0 == day })?.1 {
-                    // Completed day: prorate by the post-reset fraction. Today's row,
-                    // if supplied, represents the elapsed day rather than a future full day.
-                    let covered = min(86400, now.timeIntervalSince(day))
-                    let cost = row.cloud.usd(using: pricing) * overlap / max(1, covered)
-                    observed += cost
-                    total += cost
-                } else if let dailyAverage {
-                    // Daily reporting lags: project only the in-window missing interval
-                    // using the latest three reported days as a rate, never as actual spend.
-                    total += dailyAverage * overlap / 86400
-                } else {
-                    return nil
-                }
-                day = next
+            guard !reference.isEmpty else {
+                return observed.isEmpty ? nil : (observedUSD, deltaPct)
             }
-            // A historical model mix is only an estimate. Subtracting this
-            // window's model-priced local USD must never erase reported cloud USD.
-            return (calibrated.map { max(observed, $0) } ?? total, deltaPct)
+            let dailyAverage = reference.reduce(0.0) { $0 + $1.1.cloud.usd(using: pricing) } / Double(reference.count)
+            let missingSeconds = window.slices.reduce(0.0) { total, slice in
+                total + (slice.row == nil ? slice.overlap : slice.unobservedOverlap)
+            }
+            return (observedUSD + dailyAverage * missingSeconds / 86_400, deltaPct)
         }
 
         func cloudUSD(windowStart: Date?, using pricing: CodexValue.Pricing, now: Date = Date(),
@@ -270,9 +286,9 @@ enum CodexServerUsage {
         /// per-day view has context), and mixing the two ranges on one row was misleading.
         func cloudTokenShare(windowStart: Date? = nil) -> Double? {
             let scoped = windowStart == nil ? days : daysInWindow(windowStart)
-            let total = scoped.reduce(0) { $0 + $1.total.total }
+            let total = scoped.reduce(0) { UsageNumbers.sum($0, $1.total.total) }
             guard total > 0 else { return nil }
-            let cloud = scoped.reduce(0) { $0 + $1.cloud.total }
+            let cloud = scoped.reduce(0) { UsageNumbers.sum($0, $1.cloud.total) }
             return Double(cloud) / Double(total)
         }
 
@@ -325,6 +341,30 @@ enum CodexServerUsage {
         return (valuation?.cloudUSD, pctSoFar, extrapolated?.weekly, extrapolated?.monthly)
     }
 
+    static func codexHeaderValuation(
+        serverUsage: Snapshot?, todayStats: TodayStats?, windowStart: Date?,
+        usedPercent: Double?, plan: String?, now: Date = Date(), history: [UsageSnapshot]? = nil
+    ) -> (monthlyUSD: Double?, weeklyLimitText: String?, suffix: String?) {
+        let valuation = codexExtrapolatedValue(
+            serverUsage: serverUsage, windowStart: windowStart, usedPercent: usedPercent,
+            localUSD: todayStats?.codexCost(in: windowStart) ?? 0, now: now, history: history
+        )
+        let localTokens = todayStats?.codexTokens(in: windowStart) ?? 0
+        let cloudTokens = serverUsage?.cloudTokensInWindow(windowStart: windowStart, now: now) ?? 0
+        let weeklyLimit = CodexValue.weeklyLimitText(
+            tokensSoFar: Double(localTokens) + cloudTokens, pctSoFar: valuation.pctSoFar
+        )
+        let suffix: String?
+        if let monthly = valuation.monthly, let price = CodexValue.planPriceMonthly(for: plan), price > 0 {
+            suffix = String(format: "%.0f×", monthly / price) + (weeklyLimit.map { " · \($0)" } ?? "")
+        } else if valuation.monthly == nil {
+            suffix = weeklyLimit ?? "estimating"
+        } else {
+            suffix = weeklyLimit
+        }
+        return (valuation.monthly, weeklyLimit, suffix)
+    }
+
     // MARK: - Endpoints
 
     static let dailyCountsURL = "https://chatgpt.com/backend-api/wham/analytics/daily-workspace-usage-counts"
@@ -343,7 +383,10 @@ enum CodexServerUsage {
     /// `windowStart` scopes the per-conversation attribution: `weekly_limit_percent` is
     /// relative to the weekly window a conversation ran in, so summing conversations
     /// across windows over-counts badly (observed: 115% of a single window).
-    static func fetch(days: Int = 8, windowStart: Date? = nil, timeout: Double = 20) async -> Snapshot? {
+    static func fetch(
+        days: Int = 8, windowStart: Date? = nil, timeout: Double = 20,
+        preharvestedIDs: [String]? = nil, preloadedLocalIDs: Set<String>? = nil
+    ) async -> Snapshot? {
         guard let auth = try? Auth.codex() else { return nil }
         var headers = [
             "Authorization": "Bearer \(auth.accessToken)",
@@ -357,12 +400,13 @@ enum CodexServerUsage {
         }
         var snapshot = Snapshot(fetchedAt: Date(), days: dayRows)
 
-        let ids = harvestConversationIDs(since: Date().addingTimeInterval(-Double(days + 1) * 86_400))
+        let ids = preharvestedIDs
+            ?? harvestConversationIDs(since: Date().addingTimeInterval(-Double(days + 1) * 86_400))
         guard !ids.isEmpty else {
             snapshot.notes.append("no conversation ids found in desktop logs")
             return snapshot
         }
-        let localIDs = localRolloutThreadIDs()
+        let localIDs = preloadedLocalIDs ?? localRolloutThreadIDs()
         guard let rows = try? await threadUsage(ids: ids, headers: headers, timeout: timeout) else {
             snapshot.notes.append("thread usage query failed")
             return snapshot
@@ -404,8 +448,8 @@ enum CodexServerUsage {
         let cloud = conversations.filter { !$0.hasLocalRollout && $0.weeklyPct > 0 }
         let local = conversations.filter { $0.hasLocalRollout && $0.weeklyPct > 0 }
         return (conversations,
-                cloud.isEmpty ? nil : cloud.reduce(0) { $0 + $1.weeklyPct },
-                local.isEmpty ? nil : local.reduce(0) { $0 + $1.weeklyPct },
+                cloud.isEmpty ? nil : UsageNumbers.percent(cloud.reduce(0) { $0 + $1.weeklyPct }),
+                local.isEmpty ? nil : UsageNumbers.percent(local.reduce(0) { $0 + $1.weeklyPct }),
                 excluded)
     }
 
@@ -445,8 +489,7 @@ enum CodexServerUsage {
                 let counts = TokenCounts(uncached: try int(client["uncached_text_input_tokens"]),
                                          cached: try int(client["cached_text_input_tokens"]),
                                          output: try int(client["text_output_tokens"]))
-                // Every later token subtotal is a subset of this nonnegative
-                // response total. Reject overflow before using unchecked sums.
+                // Every later token subtotal is a subset of this nonnegative response total.
                 for count in [counts.uncached, counts.cached, counts.output] {
                     let (sum, overflow) = responseTokens.addingReportingOverflow(count)
                     guard !overflow else { throw CodexServerUsageError("daily counts: token total overflow") }
@@ -503,6 +546,149 @@ enum CodexServerUsage {
 
     // MARK: - Local id harvesting
 
+    private struct LogMetadata {
+        let inode: ino_t
+        let device: dev_t
+        let modified: Date
+        let size: UInt64
+
+        init?(_ info: stat) {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+            inode = info.st_ino
+            device = info.st_dev
+            modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+                            + Double(info.st_mtimespec.tv_nsec) / 1e9)
+            size = UInt64(info.st_size)
+        }
+
+        func canContinue(with current: LogMetadata) -> Bool {
+            inode == current.inode && device == current.device
+                && (size < current.size || (size == current.size && modified == current.modified))
+        }
+    }
+
+    private struct LogScan {
+        var metadata: LogMetadata
+        var offset: UInt64 = 0
+        var prefixDigest = Data()
+        var ids: Set<String> = []
+        var tail = Data()
+
+        private static let marker = Data("conversationId=".utf8)
+        private static let maxTail = 64 * 1024
+        private static let chunkSize = 256 * 1024
+        private static let digestSampleSize: UInt64 = 4096
+
+        mutating func read(path: String, budget: inout Int) -> Bool {
+            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { return true }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+
+            var info = stat()
+            guard fstat(fd, &info) == 0, let opened = LogMetadata(info),
+                  metadata.canContinue(with: opened) else { return false }
+            if offset > 0, Self.digest(handle, through: offset) != prefixDigest {
+                offset = 0
+                ids.removeAll()
+                tail.removeAll()
+            }
+            guard (try? handle.seek(toOffset: offset)) != nil else { return true }
+            while budget > 0, offset < metadata.size {
+                let limit = Int(min(UInt64(min(budget, Self.chunkSize)), metadata.size - offset))
+                guard let chunk = try? handle.read(upToCount: limit), !chunk.isEmpty else { break }
+                budget -= chunk.count
+                offset += UInt64(chunk.count)
+                collectIDs(from: chunk)
+            }
+
+            if offset > 0 {
+                guard let digest = Self.digest(handle, through: offset) else { return false }
+                prefixDigest = digest
+            }
+            guard fstat(fd, &info) == 0, let finished = LogMetadata(info) else { return false }
+            return metadata.canContinue(with: finished)
+        }
+
+        private static func digest(_ handle: FileHandle, through offset: UInt64) -> Data? {
+            let sampleSize = Int(min(digestSampleSize, offset))
+            do {
+                try handle.seek(toOffset: 0)
+                guard let head = try handle.read(upToCount: sampleSize), head.count == sampleSize else { return nil }
+                try handle.seek(toOffset: offset - UInt64(sampleSize))
+                guard let tail = try handle.read(upToCount: sampleSize), tail.count == sampleSize else { return nil }
+                var hash = SHA256()
+                hash.update(data: head)
+                hash.update(data: tail)
+                withUnsafeBytes(of: offset.bigEndian) { hash.update(bufferPointer: $0) }
+                return Data(hash.finalize())
+            } catch {
+                return nil
+            }
+        }
+
+        private mutating func collectIDs(from chunk: Data) {
+            var bytes = tail
+            bytes.append(chunk)
+            var cursor = bytes.startIndex
+            while let marker = bytes.range(of: Self.marker, in: cursor..<bytes.endIndex),
+                  bytes.endIndex - marker.upperBound >= 36 {
+                cursor = marker.upperBound
+                let id = String(decoding: bytes[cursor..<(cursor + 36)], as: UTF8.self)
+                if isUUID(id) { ids.insert(id) }
+            }
+            let lineStart = bytes.lastIndex(of: 0x0a).map { $0 + 1 } ?? bytes.startIndex
+            tail = Data(bytes[max(lineStart, bytes.endIndex - Self.maxTail)...])
+        }
+    }
+
+    private final class ConversationLogCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var scansByRoot: [String: [String: LogScan]] = [:]
+
+        func harvest(root: URL, since: Date, byteBudget: Int) -> (ids: [String], bytesRead: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let fm = FileManager.default
+            let rootPath = root.path
+            scansByRoot = scansByRoot.filter { $0.key == rootPath || fm.fileExists(atPath: $0.key) }
+            let previous = scansByRoot[rootPath] ?? [:]
+            let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            var candidates: [(path: String, metadata: LogMetadata)] = []
+            while let url = enumerator?.nextObject() as? URL {
+                let path = url.path
+                var info = stat()
+                guard lstat(path, &info) == 0, let metadata = LogMetadata(info), metadata.modified >= since
+                else { continue }
+                candidates.append((path, metadata))
+            }
+            candidates.sort {
+                $0.metadata.modified == $1.metadata.modified ? $0.path < $1.path
+                    : $0.metadata.modified > $1.metadata.modified
+            }
+
+            var ids = Set<String>()
+            var scans: [String: LogScan] = [:]
+            let limit = max(0, byteBudget)
+            var remaining = limit
+            for (path, metadata) in candidates {
+                let cached = previous[path].flatMap { $0.metadata.canContinue(with: metadata) ? $0 : nil }
+                guard cached != nil || remaining > 0 else { continue }
+                var scan = cached ?? LogScan(metadata: metadata)
+                scan.metadata = metadata
+                if remaining > 0, scan.offset < metadata.size,
+                   !scan.read(path: path, budget: &remaining) { continue }
+                scans[path] = scan
+                ids.formUnion(scan.ids)
+            }
+            scansByRoot[rootPath] = scans
+            return (Array(ids), limit - remaining)
+        }
+    }
+
+    private static let conversationLogCache = ConversationLogCache()
+
     /// Cloud conversations never appear in a server-side list (`wham/tasks/list` is empty
     /// when nothing is queued), so ids come from the desktop app's own logs. Every
     /// `conversationId=` is collected — local *and* cloud — and the local/cloud split is
@@ -512,35 +698,18 @@ enum CodexServerUsage {
     ///
     /// The logs are chatty (~60 MB/day), so candidates are read newest-first under a
     /// byte budget and decoded lossily — a single invalid byte must not hide an id.
-    static func harvestConversationIDs(since: Date, logsRoot: URL? = nil) -> [String] {
+    static func harvestConversationIDs(
+        since: Date, logsRoot: URL? = nil, byteBudget: Int = 150 * 1024 * 1024
+    ) -> [String] {
+        harvestConversationIDsWithStats(since: since, logsRoot: logsRoot, byteBudget: byteBudget).ids
+    }
+
+    static func harvestConversationIDsWithStats(
+        since: Date, logsRoot: URL? = nil, byteBudget: Int = 150 * 1024 * 1024
+    ) -> (ids: [String], bytesRead: Int) {
         let root = logsRoot ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/com.openai.codex")
-        guard let enumerator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-
-        var candidates: [(url: URL, modified: Date, size: Int)] = []
-        for case let url as URL in enumerator {
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  let modified = values.contentModificationDate, modified >= since,
-                  let size = values.fileSize, size > 0 else { continue }
-            candidates.append((url, modified, size))
-        }
-        candidates.sort { $0.modified > $1.modified }
-
-        var ids = Set<String>()
-        var budget = 150 * 1024 * 1024
-        for candidate in candidates {
-            guard budget > 0 else { break }
-            budget -= candidate.size
-            guard let data = try? Data(contentsOf: candidate.url, options: .mappedIfSafe) else { continue }
-            let text = String(decoding: data, as: UTF8.self)
-            for line in text.split(separator: "\n") where line.contains("conversationId=") {
-                if let id = uuid(after: "conversationId=", in: line) { ids.insert(id) }
-            }
-        }
-        return Array(ids)
+        return conversationLogCache.harvest(root: root.standardizedFileURL, since: since, byteBudget: byteBudget)
     }
 
     /// Thread ids that this Mac has a rollout file for (the local/cloud discriminator).
@@ -645,6 +814,72 @@ enum CodexServerUsage {
             throw CodexServerUsageError("HTTP \(code)")
         }
         return data
+    }
+    fileprivate static func checkedTokenTotal(_ counts: some Sequence<Int>) -> Int? {
+        var total = 0
+        for count in counts {
+            let (sum, overflow) = total.addingReportingOverflow(count)
+            guard count >= 0, !overflow else { return nil }
+            total = sum
+        }
+        return total
+    }
+}
+
+extension CodexServerUsage.TokenCounts {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(uncached: try values.decode(Int.self, forKey: .uncached),
+                  cached: try values.decode(Int.self, forKey: .cached),
+                  output: try values.decode(Int.self, forKey: .output))
+        guard CodexServerUsage.checkedTokenTotal([uncached, cached, output]) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: values.codingPath,
+                                                    debugDescription: "Invalid token counts or total overflow"))
+        }
+    }
+}
+
+extension CodexServerUsage.Day {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(date: try values.decode(String.self, forKey: .date),
+                  local: try values.decode(CodexServerUsage.TokenCounts.self, forKey: .local),
+                  cloud: try values.decode(CodexServerUsage.TokenCounts.self, forKey: .cloud),
+                  other: try values.decode(CodexServerUsage.TokenCounts.self, forKey: .other))
+        guard CodexServerUsage.checkedTokenTotal([local.total, cloud.total, other.total]) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: values.codingPath,
+                                                    debugDescription: "Daily token total overflow"))
+        }
+    }
+}
+
+extension CodexServerUsage.Conversation {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let percent = try values.decode(Double.self, forKey: .weeklyPct)
+        guard let weeklyPct = UsageNumbers.percent(percent) else {
+            throw DecodingError.dataCorruptedError(forKey: .weeklyPct, in: values,
+                                                   debugDescription: "Invalid conversation quota percentage")
+        }
+        self.init(id: try values.decode(String.self, forKey: .id), weeklyPct: weeklyPct,
+                  status: try values.decode(String.self, forKey: .status),
+                  hasLocalRollout: try values.decode(Bool.self, forKey: .hasLocalRollout))
+    }
+}
+
+extension CodexServerUsage.Snapshot {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(fetchedAt: try values.decode(Date.self, forKey: .fetchedAt),
+                  days: try values.decode([CodexServerUsage.Day].self, forKey: .days),
+                  conversations: try values.decode([CodexServerUsage.Conversation].self, forKey: .conversations),
+                  cloudQuotaPct: UsageNumbers.percent(try values.decodeIfPresent(Double.self, forKey: .cloudQuotaPct)),
+                  localQuotaPct: UsageNumbers.percent(try values.decodeIfPresent(Double.self, forKey: .localQuotaPct)),
+                  notes: try values.decode([String].self, forKey: .notes))
+        guard CodexServerUsage.checkedTokenTotal(days.lazy.map { $0.total.total }) != nil else {
+            throw DecodingError.dataCorruptedError(forKey: .days, in: values,
+                                                   debugDescription: "Snapshot token total overflow")
+        }
     }
 }
 

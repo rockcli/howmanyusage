@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 /// Aggregated "today's work" stats from local agent session logs.
@@ -318,15 +320,11 @@ enum TodayStatsScanner {
 
     /// Today's consumption of each plan's weekly window, in percent points — from the
     /// app's own snapshot history (first snapshot of the CST day = morning baseline):
-    /// delta = current % − morning %. If the window reset during the day, the baseline
-    /// is 0 (fresh window counts from zero). This is what "today" actually consumed,
-    /// unlike the raw weekly % which accumulates over the whole week.
-    static func todayWeeklyDeltas() -> [String: Double] {
-        let hist = StateStore.history()
-        guard !hist.isEmpty else { return [:] }
-        var cst = Calendar(identifier: .gregorian)
-        cst.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
-        let todayStart = cst.startOfDay(for: Date())
+    /// delta = current % − morning %. A reset epoch change or a manual reset
+    /// moves the baseline to zero for the current window.
+    static func todayWeeklyDeltas(history: [UsageSnapshot]? = nil, now: Date = Date()) -> [String: Double] {
+        let hist = (history ?? StateStore.history()).filter { $0.ts <= now }.sorted { $0.ts < $1.ts }
+        let todayStart = cstCalendar.startOfDay(for: now)
 
         func value(_ s: UsageSnapshot, _ id: String) -> Double? {
             switch id {
@@ -344,42 +342,32 @@ enum TodayStatsScanner {
             default: return nil
             }
         }
-        func sameWindow(_ a: String, _ b: String) -> Bool {
-            guard let x = Double(a), let y = Double(b) else { return false }
-            return abs(x - y) < 300 // tolerate the ~1s floating noise
+        func epoch(_ s: UsageSnapshot, _ id: String) -> Double? {
+            guard let raw = reset(s, id), let epoch = Double(raw), epoch.isFinite else { return nil }
+            return epoch
         }
 
         var result: [String: Double] = [:]
         for id in ["codex", "claude", "antigravity"] {
-            // Current value: the LAST snapshot that has one (throttled refreshes
-            // used to write nil rows — never trust the bare tail).
-            guard let current = hist.reversed().first(where: { value($0, id) != nil }) else { continue }
-            guard let curPct = value(current, id) else { continue }
-            let curReset = reset(current, id)
-
-            var baseline: Double?
-            var baselineReset: String?
-            // Morning baseline: first snapshot of the CST day with a value.
-            for s in hist where s.ts >= todayStart {
-                guard let v = value(s, id) else { continue }
-                baseline = v
-                baselineReset = reset(s, id)
-                break
+            let samples = hist.compactMap { row -> (ts: Date, pct: Double, reset: Double?)? in
+                guard let pct = value(row, id), pct.isFinite else { return nil }
+                return (row.ts, pct, epoch(row, id))
             }
-            // App was off at midnight: fall back to the last snapshot before today.
-            if baseline == nil {
-                for s in hist.reversed() where s.ts < todayStart {
-                    guard let v = value(s, id) else { continue }
-                    baseline = v
-                    baselineReset = reset(s, id)
-                    break
+            guard let current = samples.last, current.reset != nil else { continue }
+            let first = samples.firstIndex { $0.ts >= todayStart } ?? (samples.count - 1)
+            var baseline = samples[first].pct
+            guard var previousReset = samples[first].reset else { continue }
+            var previousPct = baseline
+            for sample in samples.dropFirst(first + 1) {
+                guard let reset = sample.reset else { continue }
+                // Tolerate small differences in the reported reset time.
+                if abs(reset - previousReset) >= 300 || QuotaValueEstimate.isResetDrop(from: previousPct, to: sample.pct) {
+                    baseline = 0
                 }
+                previousReset = reset
+                previousPct = sample.pct
             }
-            if let baseline, let baselineReset, let curReset, sameWindow(baselineReset, curReset) {
-                result[id] = max(0, curPct - baseline) // same window: today's delta
-            } else {
-                result[id] = max(0, curPct) // window reset today: fresh window from 0
-            }
+            result[id] = max(0, current.pct - baseline)
         }
         return result
     }
@@ -680,18 +668,19 @@ enum TodayStatsScanner {
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
-    private static func entryDate(_ d: [String: Any]) -> Date? {
-        if let t = (d["timestamp"] as? String) ?? (d["created_at"] as? String) {
-            return isoFraction.date(from: t) ?? isoPlain.date(from: t)
+    static func entryDate(_ d: [String: Any]) -> Date? {
+        if let t = (d["timestamp"] as? String) ?? (d["created_at"] as? String),
+           let date = isoFraction.date(from: t) ?? isoPlain.date(from: t) {
+            return date
         }
-        if let ms = (d["time"] as? NSNumber)?.doubleValue ?? (d["created_at"] as? NSNumber)?.doubleValue {
+        if let ms = UsageNumbers.finite(d["time"]) ?? UsageNumbers.finite(d["created_at"]) {
             return UsageNumbers.date(epoch: ms / 1000)
         }
         return nil
     }
 
     /// Claude wraps tool results in "user" entries — those are not instructions.
-    private static func isToolResultOnly(_ content: Any?) -> Bool {
+    static func isToolResultOnly(_ content: Any?) -> Bool {
         guard let arr = content as? [[String: Any]], !arr.isEmpty else { return false }
         return arr.allSatisfy { ($0["type"] as? String) == "tool_result" }
     }
@@ -750,28 +739,20 @@ enum TodayStatsScanner {
 
     // MARK: - Per-file index cache
 
-    private struct CachedClaudeRequest: Codable {
-        let ids: [String]
-        let timestamp: Date
-        let start: Date?
-        let model: String?
-        let input: Int
-        let cache5m: Int
-        let cache1h: Int
-        let cacheRead: Int
-        let output: Int
-    }
-
-    private struct ClaudeFileCache: Codable {
-        let modified: Date
-        let size: Int
-        let coveredFrom: Date
-        let upperBound: Date
-        let hadFutureEntries: Bool
-        let requests: [CachedClaudeRequest]
-        let unidentifiedStarts: [Date]
-        let promptTimestamps: [Date]
-        let toolCallTimestamps: [Date]
+    private struct ClaudeFileCache: AccountingFileCache {
+        var modified = Date.distantPast
+        var size = 0
+        var inode: UInt64?
+        var parsedOffset: UInt64 = 0
+        var prefixDigest: String?
+        var coveredFrom = Date.distantPast
+        var upperBound = Date.distantPast
+        var hadFutureEntries = false
+        var requestStart: Date?
+        var requests: [ClaudeAccounting.Request] = []
+        var unidentifiedStarts: [Date] = []
+        var promptTimestamps: [Date] = []
+        var toolCallTimestamps: [Date] = []
     }
 
     private struct CachedCodexUsage: Codable {
@@ -787,16 +768,22 @@ enum TodayStatsScanner {
         let pct: Double
     }
 
-    private struct CodexFileCache: Codable {
-        let modified: Date
-        let size: Int
-        let coveredFrom: Date
-        let upperBound: Date
-        let hadFutureEntries: Bool
-        let usages: [CachedCodexUsage]
-        let pcts: [CachedCodexPct]
-        let promptTimestamps: [Date]
-        let toolCallTimestamps: [Date]
+    private struct CodexFileCache: AccountingFileCache {
+        var modified = Date.distantPast
+        var size = 0
+        var inode: UInt64?
+        var parsedOffset: UInt64 = 0
+        var prefixDigest: String?
+        var coveredFrom = Date.distantPast
+        var upperBound = Date.distantPast
+        var hadFutureEntries = false
+        var turnStarted: Date?
+        var model: String?
+        var usageState = CodexAccountingState()
+        var usages: [CachedCodexUsage] = []
+        var pcts: [CachedCodexPct] = []
+        var promptTimestamps: [Date] = []
+        var toolCallTimestamps: [Date] = []
     }
 
     private struct CachedAntigravityStep: Codable {
@@ -817,7 +804,7 @@ enum TodayStatsScanner {
     }
 
     private struct TodayStatsFileIndex: Codable {
-        var version = 3
+        var version = 4
         var claude: [String: ClaudeFileCache] = [:]
         var codex: [String: CodexFileCache] = [:]
         var antigravity: [String: AntigravityFileCache] = [:]
@@ -826,7 +813,7 @@ enum TodayStatsScanner {
     private static func loadFileIndex(from url: URL) -> TodayStatsFileIndex {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(TodayStatsFileIndex.self, from: data),
-              decoded.version == 3 else {
+              decoded.version == 4 else {
             return TodayStatsFileIndex()
         }
         return decoded
@@ -860,121 +847,43 @@ enum TodayStatsScanner {
     ) -> (partial: Partial, files: [String: ClaudeFileCache], dirty: Bool) {
         var result = Partial()
         result.claudeTodayTokens = 0
-        struct Request {
-            var ids: Set<String>
-            let timestamp: Date
-            var start: Date?
-            let model: String?
-            let input: Int
-            let cache5m: Int
-            let cache1h: Int
-            let cacheRead: Int
-            let output: Int
-            var tokens: Int { UsageNumbers.sum(input, cache5m, cache1h, cacheRead, output) }
-        }
-        var requests: [String: Request] = [:]
-        var aliases: [String: String] = [:]
-        func mergeRequest(_ req: Request, into requests: inout [String: Request], aliases: inout [String: String]) {
-            let sortedIDs = req.ids.sorted()
-            guard let firstID = sortedIDs.first else { return }
-            let existing = Set(sortedIDs.compactMap { aliases[$0] })
-            let canonical = existing.sorted().first ?? firstID
-            let candidates = existing.compactMap { requests[$0] } + [req]
-            var best = candidates.max { $0.tokens < $1.tokens }!
-            best.start = candidates.compactMap(\.start).min()
-            best.ids = candidates.reduce(into: Set<String>()) { $0.formUnion($1.ids) }
-            for key in existing { requests.removeValue(forKey: key) }
-            if existing.count > 1 {
-                for (alias, key) in aliases where existing.contains(key) { aliases[alias] = canonical }
-            }
-            for id in best.ids { aliases[id] = canonical }
-            requests[canonical] = best
-        }
+        var requests = ClaudeAccounting.Requests()
 
         let readStart = min(windowStart ?? todayStart, todayStart, cutoff)
         let root = home.appendingPathComponent(".claude/projects")
         var nextFiles: [String: ClaudeFileCache] = [:]
         var dirty = false
-        guard let files = FileManager.default.enumerator(at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]) else {
-            return (result, [:], !oldFiles.isEmpty)
-        }
-        for case let file as URL in files where file.pathExtension == "jsonl" {
-            guard let meta = fileMetadata(file), meta.modified >= readStart else { continue }
+        for (file, meta) in AccountingJSONL.files(in: root, modifiedSince: readStart) {
             let key = file.path
-            let entry: ClaudeFileCache
-            if let old = oldFiles[key],
-               canReuseFileCache(
-                   modified: meta.modified, size: meta.size, readStart: readStart, now: now,
-                   cachedModified: old.modified, cachedSize: old.size,
-                   coveredFrom: old.coveredFrom, upperBound: old.upperBound, hadFutureEntries: old.hadFutureEntries
-               ) {
-                entry = old
-            } else {
-                dirty = true
-                let child = file.pathComponents.contains("subagents")
-                var requestStart: Date?
-                var fileRequests: [String: Request] = [:]
-                var fileAliases: [String: String] = [:]
-                var unidentifiedStarts: [Date] = []
-                var promptTimestamps: [Date] = []
-                var toolCallTimestamps: [Date] = []
-                let hadFuture = parseFile(file, cutoff: readStart, upperBound: now, includeEarlierTypes: ["user"]) { ts, row in
-                    guard let message = row["message"] as? [String: Any] else { return }
-                    if row["type"] as? String == "user" { requestStart = ts }
-                    if row["type"] as? String == "assistant", let usage = message["usage"] as? [String: Any] {
-                        let cache = usage["cache_creation"] as? [String: Any]
-                        let oneHour = UsageNumbers.count(cache?["ephemeral_1h_input_tokens"])
-                        let cacheTotal = UsageNumbers.count(usage["cache_creation_input_tokens"])
-                        let ids = Set([(row["requestId"] as? String).flatMap { $0.isEmpty ? nil : "request:" + $0 },
-                                       (message["id"] as? String).flatMap { $0.isEmpty ? nil : "message:" + $0 }].compactMap { $0 })
-                        let request = Request(ids: ids, timestamp: ts, start: requestStart, model: message["model"] as? String,
-                            input: UsageNumbers.count(usage["input_tokens"]),
-                            cache5m: UsageNumbers.integer(cache?["ephemeral_5m_input_tokens"]).map { max(0, $0) } ?? max(0, cacheTotal - oneHour),
-                            cache1h: oneHour, cacheRead: UsageNumbers.count(usage["cache_read_input_tokens"]),
-                            output: UsageNumbers.count(usage["output_tokens"]))
-                        if request.tokens > 0 {
-                            if !ids.isEmpty {
-                                mergeRequest(request, into: &fileRequests, aliases: &fileAliases)
-                            } else if let requestStart {
-                                unidentifiedStarts.append(requestStart)
-                            }
-                        }
-                    }
-                    guard ts >= readStart else { return }
-                    let user = !child && row["type"] as? String == "user" && !isToolResultOnly(message["content"])
-                    if user { promptTimestamps.append(ts) }
-                    if let blocks = message["content"] as? [[String: Any]] {
-                        let count = blocks.filter { $0["type"] as? String == "tool_use" }.count
-                        if count > 0 {
-                            for _ in 0..<count { toolCallTimestamps.append(ts) }
-                        }
+            let child = file.pathComponents.contains("subagents")
+            guard let scan = AccountingJSONL.scan(file, metadata: meta, old: oldFiles[key], from: readStart, now: now,
+                                                 includesNow: false, consume: { entry, ts, row in
+                guard let message = row["message"] as? [String: Any] else { return }
+                let type = row["type"] as? String
+                if type == "user" { entry.requestStart = ts }
+                guard ts >= entry.coveredFrom else { return }
+                if type == "assistant", let request = ClaudeAccounting.Request(row: row, message: message,
+                                                                               timestamp: ts, start: entry.requestStart) {
+                    if !request.ids.isEmpty {
+                        entry.requests.append(request)
+                    } else if let start = entry.requestStart {
+                        entry.unidentifiedStarts.append(start)
                     }
                 }
-                entry = ClaudeFileCache(
-                    modified: meta.modified, size: meta.size, coveredFrom: readStart, upperBound: now,
-                    hadFutureEntries: hadFuture,
-                    requests: fileRequests.values.map {
-                        CachedClaudeRequest(
-                            ids: Array($0.ids), timestamp: $0.timestamp, start: $0.start, model: $0.model,
-                            input: $0.input, cache5m: $0.cache5m, cache1h: $0.cache1h,
-                            cacheRead: $0.cacheRead, output: $0.output
-                        )
-                    },
-                    unidentifiedStarts: unidentifiedStarts,
-                    promptTimestamps: promptTimestamps,
-                    toolCallTimestamps: toolCallTimestamps
-                )
-            }
-            nextFiles[key] = entry
-            for r in entry.requests where r.timestamp >= readStart && r.timestamp < now {
-                let req = Request(
-                    ids: Set(r.ids), timestamp: r.timestamp, start: r.start, model: r.model,
-                    input: r.input, cache5m: r.cache5m, cache1h: r.cache1h,
-                    cacheRead: r.cacheRead, output: r.output
-                )
-                mergeRequest(req, into: &requests, aliases: &aliases)
+                if !child && type == "user" && !isToolResultOnly(message["content"]) {
+                    entry.promptTimestamps.append(ts)
+                }
+                if let blocks = message["content"] as? [[String: Any]] {
+                    for block in blocks where block["type"] as? String == "tool_use" {
+                        entry.toolCallTimestamps.append(ts)
+                    }
+                }
+            }) else { continue }
+            nextFiles[key] = scan.committed
+            dirty = dirty || scan.changed
+            let entry = scan.current
+            for request in entry.requests where request.timestamp >= readStart && request.timestamp < now {
+                requests.merge(request)
             }
             for start in entry.unidentifiedStarts where WeeklyWindow.includesRequest(startedAt: start, boundary: windowStart) {
                 result.claudeWindowUnpriced = true
@@ -1020,88 +929,43 @@ enum TodayStatsScanner {
         let readStart = min(cutoff, weekStart, windowStart ?? weekStart)
         var nextFiles: [String: CodexFileCache] = [:]
         var dirty = false
-        guard let files = FileManager.default.enumerator(at: home.appendingPathComponent(".codex/sessions"),
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]) else {
-            return (s, [:], !oldFiles.isEmpty)
-        }
-        for case let file as URL in files where file.pathExtension == "jsonl" {
-            guard let meta = fileMetadata(file), meta.modified >= readStart else { continue }
+        let root = home.appendingPathComponent(".codex/sessions")
+        for (file, meta) in AccountingJSONL.files(in: root, modifiedSince: readStart) {
             let key = file.path
-            let entry: CodexFileCache
-            if let old = oldFiles[key],
-               canReuseFileCache(
-                   modified: meta.modified, size: meta.size, readStart: readStart, now: now,
-                   cachedModified: old.modified, cachedSize: old.size,
-                   coveredFrom: old.coveredFrom, upperBound: old.upperBound, hadFutureEntries: old.hadFutureEntries
-               ) {
-                entry = old
-            } else {
-                dirty = true
-                var turnStarted: Date?
-                var model: String?
-                var previousTotal: [String: Int]?
-                var canonicalSinceLegacy = false
-                var fileResponseIDs = Set<String>()
-                var usages: [CachedCodexUsage] = []
-                var pcts: [CachedCodexPct] = []
-                var promptTimestamps: [Date] = []
-                var toolCallTimestamps: [Date] = []
-
-                func recordUsage(_ usage: [String: Any], responseID: String?, at ts: Date) {
-                    guard ts >= readStart else { return }
-                    let input = UsageNumbers.count(usage["input_tokens"])
-                    let cached = UsageNumbers.count(usage["cached_input_tokens"])
-                    let output = UsageNumbers.count(usage["output_tokens"])
-                    let tokens = UsageNumbers.sum(input, output)
-                    let cost = CodexValue.cost(model: model, input: input, cachedInput: cached, output: output)
-                    usages.append(CachedCodexUsage(responseID: responseID, ts: ts, turnStarted: turnStarted, cost: cost, tokens: tokens))
-                }
-                let hadFuture = parseFile(file, cutoff: readStart, upperBound: now,
-                          skip: { $0.contains("\"type\":\"reasoning\"") },
-                          includeEarlierTypes: ["turn_context", "event_msg", "token_usage_record"]) { ts, row in
-                    let payload = row["payload"] as? [String: Any] ?? [:]
-                    switch row["type"] as? String {
-                    case "turn_context":
-                        turnStarted = ts
-                        model = payload["model"] as? String
-                    case "token_usage_record":
-                        guard let id = payload["response_id"] as? String, !id.isEmpty,
-                              let usage = payload["usage"] as? [String: Any] else { return }
-                        canonicalSinceLegacy = true
-                        if fileResponseIDs.insert(id).inserted { recordUsage(usage, responseID: id, at: ts) }
-                    case "event_msg":
-                        if payload["type"] as? String == "token_count" {
-                            let info = payload["info"] as? [String: Any]
-                            let total = info?["total_token_usage"] as? [String: Int]
-                            let duplicate = total != nil && total == previousTotal
-                            if let total { previousTotal = total }
-                            if let last = info?["last_token_usage"] as? [String: Any] {
-                                if !canonicalSinceLegacy, !duplicate { recordUsage(last, responseID: nil, at: ts) }
-                                canonicalSinceLegacy = false
-                            }
-                            guard ts >= readStart else { return }
-                            let limits = payload["rate_limits"] as? [String: Any]
-                            let pct = weeklyPct(limits?["primary"] as? [String: Any])
-                                ?? weeklyPct(limits?["secondary"] as? [String: Any])
-                            if let pct { pcts.append(CachedCodexPct(ts: ts, pct: pct)) }
-                        } else if payload["type"] as? String == "user_message", payload["message"] is String, ts >= readStart {
-                            promptTimestamps.append(ts)
-                        }
-                    case "response_item":
-                        if ts >= readStart, ["custom_tool_call", "function_call"].contains(payload["type"] as? String ?? "") {
-                            toolCallTimestamps.append(ts)
-                        }
-                    default: break
+            guard let scan = AccountingJSONL.scan(file, metadata: meta, old: oldFiles[key], from: readStart, now: now,
+                                                 includesNow: false, consume: { entry, ts, row in
+                let payload = row["payload"] as? [String: Any] ?? [:]
+                let inRange = ts >= entry.coveredFrom
+                switch row["type"] as? String {
+                case "turn_context":
+                    entry.turnStarted = ts
+                    entry.model = payload["model"] as? String
+                case "token_usage_record", "event_msg":
+                    if let usage = entry.usageState.consume(type: row["type"] as? String, payload: payload), inRange {
+                        let cost = CodexValue.cost(model: entry.model, input: usage.input,
+                                                   cachedInput: usage.cached, output: usage.output)
+                        entry.usages.append(CachedCodexUsage(responseID: usage.responseID, ts: ts,
+                                                             turnStarted: entry.turnStarted, cost: cost, tokens: usage.tokens))
                     }
+                    guard inRange else { return }
+                    if payload["type"] as? String == "token_count" {
+                        let limits = payload["rate_limits"] as? [String: Any]
+                        let pct = weeklyPct(limits?["primary"] as? [String: Any])
+                            ?? weeklyPct(limits?["secondary"] as? [String: Any])
+                        if let pct { entry.pcts.append(CachedCodexPct(ts: ts, pct: pct)) }
+                    } else if payload["type"] as? String == "user_message", payload["message"] is String {
+                        entry.promptTimestamps.append(ts)
+                    }
+                case "response_item":
+                    if inRange, ["custom_tool_call", "function_call"].contains(payload["type"] as? String ?? "") {
+                        entry.toolCallTimestamps.append(ts)
+                    }
+                default: break
                 }
-                entry = CodexFileCache(
-                    modified: meta.modified, size: meta.size, coveredFrom: readStart, upperBound: now,
-                    hadFutureEntries: hadFuture, usages: usages, pcts: pcts,
-                    promptTimestamps: promptTimestamps, toolCallTimestamps: toolCallTimestamps
-                )
-            }
-            nextFiles[key] = entry
+            }) else { continue }
+            nextFiles[key] = scan.committed
+            dirty = dirty || scan.changed
+            let entry = scan.current
             for u in entry.usages where u.ts >= readStart && u.ts < now {
                 if let id = u.responseID, !responseIDs.insert(id).inserted { continue }
                 if WeeklyWindow.includesRequest(startedAt: u.turnStarted, boundary: windowStart) {
@@ -1139,21 +1003,11 @@ enum TodayStatsScanner {
     }
 
     /// used_percent of a rate-limit slot only when it is the 7-day window
-    /// (window_minutes 10080). Codex currently reports the
-    /// 5h slot as `primary` and the weekly slot as `secondary`; never fall back
-    /// to the slot name here.
+    /// (window_minutes 10080 or limit_window_seconds 604800). Codex has reported
+    /// either slot as `primary` or `secondary`; never fall back to the slot name here.
     private static func weeklyPct(_ slot: [String: Any]?) -> Double? {
-        guard let slot else { return nil }
-        guard integer(slot["window_minutes"]) == 10080 else { return nil }
-        return UsageNumbers.percent(number(slot["used_percent"]))
-    }
-
-    private static func number(_ value: Any?) -> Double? {
-        UsageNumbers.finite(value)
-    }
-
-    private static func integer(_ value: Any?) -> Int? {
-        UsageNumbers.integer(value)
+        guard let slot, CodexWindowClassifier.explicitKind(slot) == .explicitWeekly else { return nil }
+        return UsageNumbers.percent(UsageNumbers.finite(slot["used_percent"]))
     }
 
     /// Fallback window-start detection: the last clear used_percent drop (a reset)
@@ -1279,4 +1133,321 @@ enum TodayStatsScanner {
         return (s, nextFiles, dirty)
     }
 
+}
+
+// Shared accounting state for the daily and historical scans.
+enum ClaudeAccounting {
+    struct Request: Codable {
+        var ids: Set<String>
+        let timestamp: Date
+        var start: Date?
+        let model: String?
+        let input: Int
+        let cache5m: Int
+        let cache1h: Int
+        let cacheRead: Int
+        let output: Int
+        var tokens: Int { UsageNumbers.sum(input, cache5m, cache1h, cacheRead, output) }
+
+        init?(row: [String: Any], message: [String: Any], timestamp: Date, start: Date? = nil) {
+            guard let usage = message["usage"] as? [String: Any] else { return nil }
+            ids = []
+            if let requestID = row["requestId"] as? String, !requestID.isEmpty { ids.insert("request:" + requestID) }
+            if let messageID = message["id"] as? String, !messageID.isEmpty { ids.insert("message:" + messageID) }
+            self.timestamp = timestamp
+            self.start = start
+            model = message["model"] as? String
+            input = UsageNumbers.count(usage["input_tokens"])
+            output = UsageNumbers.count(usage["output_tokens"])
+            cacheRead = UsageNumbers.count(usage["cache_read_input_tokens"])
+            let cache = usage["cache_creation"] as? [String: Any]
+            cache1h = UsageNumbers.count(cache?["ephemeral_1h_input_tokens"])
+            let cacheTotal = UsageNumbers.count(usage["cache_creation_input_tokens"])
+            cache5m = UsageNumbers.integer(cache?["ephemeral_5m_input_tokens"]).map { max(0, $0) }
+                ?? max(0, cacheTotal - cache1h)
+            guard tokens > 0 else { return nil }
+        }
+    }
+
+    struct Requests {
+        private var groups: [String: Request] = [:]
+        private var aliases: [String: String] = [:]
+        var values: Dictionary<String, Request>.Values { groups.values }
+
+        mutating func merge(_ request: Request) {
+            guard let firstID = request.ids.min() else { return }
+            let existing = Set(request.ids.compactMap { aliases[$0] }).sorted()
+            let canonical = existing.first ?? firstID
+            var best = request
+            for key in existing {
+                guard let previous = groups.removeValue(forKey: key) else { continue }
+                let ids = best.ids.union(previous.ids)
+                let start = [best.start, previous.start].compactMap { $0 }.min()
+                if previous.tokens > best.tokens ||
+                    (previous.tokens == best.tokens && previous.timestamp <= best.timestamp) {
+                    best = previous
+                }
+                best.ids = ids
+                best.start = start
+            }
+            for id in best.ids { aliases[id] = canonical }
+            groups[canonical] = best
+        }
+    }
+}
+
+struct CodexAccountingState: Codable {
+    var previousTotal: [String: Int]?
+    var canonicalSinceLegacy = false
+    var fileResponseIDs: Set<String> = []
+
+    struct Usage {
+        var responseID: String?
+        var input: Int
+        var cached: Int
+        var output: Int
+        var cumulativeDelta: Int?
+        var tokens: Int { cumulativeDelta ?? UsageNumbers.sum(input, output) }
+
+        init(_ usage: [String: Any], responseID: String? = nil) {
+            self.responseID = responseID
+            input = UsageNumbers.count(usage["input_tokens"])
+            cached = UsageNumbers.count(usage["cached_input_tokens"])
+            output = UsageNumbers.count(usage["output_tokens"])
+        }
+    }
+
+    mutating func consume(type: String?, payload: [String: Any], cumulativeFallback: Bool = false) -> Usage? {
+        if type == "token_usage_record" {
+            guard let id = payload["response_id"] as? String, !id.isEmpty,
+                  let usage = payload["usage"] as? [String: Any] else { return nil }
+            canonicalSinceLegacy = true
+            return fileResponseIDs.insert(id).inserted ? Usage(usage, responseID: id) : nil
+        }
+        guard type == "event_msg", payload["type"] as? String == "token_count",
+              let info = payload["info"] as? [String: Any] else { return nil }
+        let previous = previousTotal
+        let total = (info["total_token_usage"] as? [String: Any])?.compactMapValues(UsageNumbers.integer)
+        let duplicate = total != nil && total == previous
+        if let total { previousTotal = total }
+        let sawCanonical = canonicalSinceLegacy
+        if let last = info["last_token_usage"] as? [String: Any] {
+            canonicalSinceLegacy = false
+            return !sawCanonical && !duplicate ? Usage(last) : nil
+        }
+        guard cumulativeFallback, let total else { return nil }
+        canonicalSinceLegacy = false
+        guard !sawCanonical, !duplicate else { return nil }
+        // Early rollouts only reported cumulative totals. UsageHistory can
+        // recover tokens from those samples without assuming per-turn prices.
+        let previousCount = UsageNumbers.sum(UsageNumbers.count(previous?["input_tokens"]),
+                                             UsageNumbers.count(previous?["output_tokens"]))
+        var usage = Usage(total)
+        let count = usage.tokens
+        usage.cumulativeDelta = count >= previousCount ? count - previousCount : count
+        return usage
+    }
+}
+
+protocol AccountingFileCache: Codable {
+    init()
+    var modified: Date { get set }
+    var size: Int { get set }
+    var inode: UInt64? { get set }
+    var parsedOffset: UInt64 { get set }
+    var prefixDigest: String? { get set }
+    var coveredFrom: Date { get set }
+    var upperBound: Date { get set }
+    var hadFutureEntries: Bool { get set }
+}
+
+enum AccountingJSONL {
+    struct Metadata: Equatable {
+        let modified: Date
+        let size: Int
+        let inode: UInt64
+
+        init?(_ file: URL) {
+            var info = stat()
+            guard stat(file.path, &info) == 0 else { return nil }
+            self.init(info)
+        }
+
+        init?(_ file: FileHandle) {
+            var info = stat()
+            guard fstat(file.fileDescriptor, &info) == 0 else { return nil }
+            self.init(info)
+        }
+
+        private init?(_ info: stat) {
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  let size = Int(exactly: info.st_size), size >= 0 else { return nil }
+            self.init(modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+                                     + Double(info.st_mtimespec.tv_nsec) / 1e9),
+                      size: size, inode: UInt64(info.st_ino))
+        }
+
+        init(modified: Date, size: Int, inode: UInt64) {
+            self.modified = modified
+            self.size = size
+            self.inode = inode
+        }
+    }
+
+    static func files(in root: URL, modifiedSince start: Date,
+                      matching: (URL) -> Bool = { $0.pathExtension == "jsonl" }) -> [(URL, Metadata)] {
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
+                                                         options: [.skipsHiddenFiles]) else { return [] }
+        var candidates: [(URL, Metadata)] = []
+        for case let file as URL in files where matching(file) {
+            if let metadata = Metadata(file), metadata.modified >= start { candidates.append((file, metadata)) }
+        }
+        return candidates.sorted {
+            if $0.1.modified == $1.1.modified { return $0.0.path < $1.0.path }
+            return $0.1.modified > $1.1.modified
+        }
+    }
+
+    private final class Tail {
+        let metadata: Metadata
+        let offset: UInt64
+        let row: [String: Any]?
+
+        init(metadata: Metadata, offset: UInt64, row: [String: Any]?) {
+            self.metadata = metadata
+            self.offset = offset
+            self.row = row
+        }
+    }
+
+    // A warm scan can reuse an unchanged tail, but only terminated records enter the disk index.
+    private static let tails: NSCache<NSString, Tail> = {
+        let cache = NSCache<NSString, Tail>()
+        cache.totalCostLimit = 8 * 1_048_576
+        cache.countLimit = 256
+        return cache
+    }()
+
+    private static func prefixDigest(for file: FileHandle, upTo offset: UInt64) -> String? {
+        var hash = SHA256()
+        if offset > 0 {
+            let count = Int(min(offset, 4_096))
+            do {
+                try file.seek(toOffset: 0)
+                guard let first = try file.read(upToCount: count), first.count == count else { return nil }
+                hash.update(data: first)
+                try file.seek(toOffset: offset - UInt64(count))
+                guard let last = try file.read(upToCount: count), last.count == count else { return nil }
+                hash.update(data: last)
+            } catch { return nil }
+        }
+        var length = offset.bigEndian
+        withUnsafeBytes(of: &length) { hash.update(bufferPointer: $0) }
+        return Data(hash.finalize()).base64EncodedString()
+    }
+
+    static func scan<Cache: AccountingFileCache>(
+        _ file: URL, metadata: Metadata, old: Cache?, from start: Date, now: Date, includesNow: Bool,
+        onFileRead: ((URL) -> Void)? = nil, consume: (inout Cache, Date, [String: Any]) -> Void
+    ) -> (committed: Cache, current: Cache, changed: Bool)? {
+        let key = file.path as NSString
+        var damagedPrefix = false
+        func noteTruncation(inode: UInt64?, size: UInt64) {
+            if let old, let inode, old.inode == inode, size < old.parsedOffset {
+                damagedPrefix = true
+            }
+        }
+        func apply(_ row: [String: Any], to entry: inout Cache) {
+            guard let ts = TodayStatsScanner.entryDate(row) else { return }
+            if ts > now || (!includesNow && ts == now) {
+                entry.hadFutureEntries = true
+            } else {
+                consume(&entry, ts, row)
+            }
+        }
+        typealias Scan = (committed: Cache, current: Cache, changed: Bool)
+        func attempt(_ expected: Metadata, allowResume: Bool) -> Scan? {
+            noteTruncation(inode: expected.inode, size: UInt64(expected.size))
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? handle.close() }
+            guard let observed = Metadata(handle), observed.inode == expected.inode else { return nil }
+
+            var entry = Cache()
+            entry.coveredFrom = start
+            if let old, old.inode == observed.inode {
+                noteTruncation(inode: observed.inode, size: UInt64(observed.size))
+                let offset = old.parsedOffset
+                let digest = old.prefixDigest.flatMap { _ in prefixDigest(for: handle, upTo: offset) }
+                if offset > 0, let digest, digest != old.prefixDigest { damagedPrefix = true }
+                if allowResume, !damagedPrefix, offset == 0 || digest != nil,
+                   old.size != observed.size || old.modified == observed.modified,
+                   old.coveredFrom <= start, old.upperBound <= now, !old.hadFutureEntries || old.upperBound == now {
+                    entry = old
+                    if old.size == observed.size, old.modified == observed.modified, Metadata(file) == observed {
+                        if offset == UInt64(observed.size) { return (old, old, false) }
+                        if let tail = tails.object(forKey: key), tail.metadata == observed, tail.offset == offset {
+                            var current = old
+                            if let row = tail.row { apply(row, to: &current) }
+                            if current.hadFutureEntries && !old.hadFutureEntries {
+                                entry.hadFutureEntries = true
+                                entry.upperBound = now
+                                return (entry, current, true)
+                            }
+                            return (old, current, false)
+                        }
+                    }
+                }
+            }
+
+            let offset = entry.parsedOffset
+            onFileRead?(file)
+            var tail: [String: Any]?
+            let result = LocalJSONL.readIncremental(handle, fromOffset: offset, matching: { line in
+                line.contains("\"timestamp\"") || line.contains("\"time\"") || line.contains("\"created_at\"")
+            }) { _, row, terminated in
+                if terminated { apply(row, to: &entry) }
+                else { tail = row }
+            }
+            noteTruncation(inode: result.inode, size: result.fileSize)
+            guard result.success, result.inode == expected.inode, result.fileSize >= offset,
+                  let size = Int(exactly: result.fileSize),
+                  let digest = prefixDigest(for: handle, upTo: result.safeNextOffset) else { return nil }
+            if offset > 0 {
+                let resumedDigest = offset == result.safeNextOffset ? digest : prefixDigest(for: handle, upTo: offset)
+                guard resumedDigest == entry.prefixDigest else {
+                    if resumedDigest != nil { damagedPrefix = true }
+                    return nil
+                }
+            }
+            let scanned = Metadata(modified: result.modified ?? expected.modified, size: size, inode: expected.inode)
+            guard let latest = Metadata(file) else { return nil }
+            noteTruncation(inode: latest.inode, size: UInt64(latest.size))
+            guard latest.inode == scanned.inode,
+                  latest.size > scanned.size || (latest.size == scanned.size && latest.modified == scanned.modified) else {
+                return nil
+            }
+
+            entry.modified = scanned.modified
+            entry.size = scanned.size
+            entry.inode = scanned.inode
+            entry.parsedOffset = result.safeNextOffset
+            entry.prefixDigest = digest
+            entry.upperBound = now
+            var current = entry
+            if result.safeNextOffset < result.fileSize {
+                if let tail { apply(tail, to: &current) }
+                entry.hadFutureEntries = current.hadFutureEntries
+                let pending = Tail(metadata: scanned, offset: result.safeNextOffset, row: tail)
+                tails.setObject(pending, forKey: key, cost: tail == nil ? 1 : size - Int(result.safeNextOffset))
+            } else {
+                tails.removeObject(forKey: key)
+            }
+            return (entry, current, true)
+        }
+
+        if let scanned = attempt(metadata, allowResume: true) { return scanned }
+        if let refreshed = Metadata(file), let scanned = attempt(refreshed, allowResume: false) { return scanned }
+        guard let old, !damagedPrefix, old.upperBound <= now else { return nil }
+        return (old, old, false)
+    }
 }

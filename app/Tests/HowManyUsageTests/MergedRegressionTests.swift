@@ -143,14 +143,24 @@ struct MergedRegressionTests {
         #expect(UsageHistoryScanner.scan(home: home, now: now).days.last?.antigravity == 15)
         let indexURL = home.appendingPathComponent(".config/howmanyusage/usage-history-index.json")
         var index = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as? [String: Any])
-        #expect(index["version"] as? Int == 3)
+        #expect(index["version"] as? Int == 4)
         index["version"] = 2
         var files = try #require(index["files"] as? [String: [String: Any]])
         let key = try #require(files.keys.first)
         var cached = try #require(files[key])
-        var days = try #require(cached["days"] as? [[String: Any]])
-        days[0]["antigravity"] = 999
-        cached["days"] = days
+        cached["antigravitySteps"] = [Any]()
+        cached["days"] = [
+            boundary.timeIntervalSinceReferenceDate,
+            [
+                "date": boundary.timeIntervalSinceReferenceDate,
+                "codex": 0,
+                "claude": 0,
+                "deepseek": 0,
+                "antigravity": 999,
+                "prompts": 0,
+                "observed": true,
+            ] as [String: Any],
+        ] as [Any]
         files[key] = cached
         index["files"] = files
         try JSONSerialization.data(withJSONObject: index).write(to: indexURL)
@@ -159,6 +169,6 @@ struct MergedRegressionTests {
         #expect(reads == 1)
         #expect(rebuilt.days.last?.antigravity == 15)
         let saved = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as? [String: Any])
-        #expect(saved["version"] as? Int == 3)
+        #expect(saved["version"] as? Int == 4)
     }
 }

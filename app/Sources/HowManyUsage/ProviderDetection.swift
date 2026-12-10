@@ -112,8 +112,7 @@ enum ProviderDetection {
     }
 
     private static func hasDeepSeek(in env: Environment) -> Bool {
-        if let key = env.env["DEEPSEEK_API_KEY"], !key.isEmpty { return true }
-        if hasDeepSeekKeyInShellRC(in: env) { return true }
+        if Auth.deepSeekKey(home: env.home, env: env.env) != nil { return true }
         if hasExecutable("dsh", in: env) || hasExecutable("pi", in: env) { return true }
         if hasApp("DeepSeek.app", in: env) { return true }
         return hasAnyRelativePath([
@@ -166,18 +165,6 @@ enum ProviderDetection {
         for rel in paths {
             let candidate = env.home.appendingPathComponent(rel).path
             if fm.fileExists(atPath: candidate) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func hasDeepSeekKeyInShellRC(in env: Environment) -> Bool {
-        let pattern = #"DEEPSEEK_API_KEY\s*=\s*["']?([A-Za-z0-9_-]{20,})["']?"#
-        for rc in [".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
-            let url = env.home.appendingPathComponent(rc)
-            if let text = try? String(contentsOf: url, encoding: .utf8),
-               text.range(of: pattern, options: .regularExpression) != nil {
                 return true
             }
         }

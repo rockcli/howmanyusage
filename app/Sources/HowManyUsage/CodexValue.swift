@@ -227,18 +227,28 @@ enum ClaudeValue {
         return table[key]
     }
 
-    static func monthlyValue(stats: TodayStats?, boundary: Date?, usedPercent: Double?) -> Double? {
+    static func monthlyValue(
+        stats: TodayStats?, boundary: Date?, usedPercent: Double?, history: [UsageSnapshot]? = nil
+    ) -> Double? {
         guard let stats, let boundary, let statsBoundary = stats.claudeWindowStart,
               abs(statsBoundary.timeIntervalSince(boundary)) < 1,
-              stats.claudeWindowUnpriced != true, let cost = stats.claudeWindowCostUSD else { return nil }
-        return extrapolate(costSoFar: cost, pctSoFar: usedPercent ?? 0)?.monthly
+              stats.claudeWindowUnpriced != true, let cost = stats.claudeWindowCostUSD,
+              let pctSoFar = WeeklyWindow.observedPercent(
+                  id: "claude", windowStart: boundary, usedPercent: usedPercent, history: history
+              ), pctSoFar > 0 else { return nil }
+        return extrapolate(costSoFar: cost, pctSoFar: pctSoFar)?.monthly
     }
 
-    static func weeklyLimitText(stats: TodayStats?, boundary: Date?, usedPercent: Double?) -> String? {
+    static func weeklyLimitText(
+        stats: TodayStats?, boundary: Date?, usedPercent: Double?, history: [UsageSnapshot]? = nil
+    ) -> String? {
         guard let stats, let boundary, let statsBoundary = stats.claudeWindowStart,
               abs(statsBoundary.timeIntervalSince(boundary)) < 1,
-              let tokens = stats.claudeWindowTokens, tokens > 0 else { return nil }
-        return CodexValue.weeklyLimitText(tokensSoFar: Double(tokens), pctSoFar: usedPercent ?? 0)
+              let tokens = stats.claudeWindowTokens, tokens > 0,
+              let pctSoFar = WeeklyWindow.observedPercent(
+                  id: "claude", windowStart: boundary, usedPercent: usedPercent, history: history
+              ), pctSoFar > 0 else { return nil }
+        return CodexValue.weeklyLimitText(tokensSoFar: Double(tokens), pctSoFar: pctSoFar)
     }
 
     /// One message's cost from a Claude session-log usage record.
