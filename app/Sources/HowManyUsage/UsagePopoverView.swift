@@ -10,7 +10,7 @@ final class UsagePopoverModel: ObservableObject {
         let quotaWindow: RateWindow?
         var quotaTodayDelta: Double? = nil
         var quotaExhaustsIn: TimeInterval? = nil
-        var quotaProjectedAtReset: Double? = nil
+        var weeklyPace: WeeklyPace? = nil
         var quotaSpikeDelta: Double? = nil
         var quotaStale = false
     }
@@ -20,6 +20,7 @@ final class UsagePopoverModel: ObservableObject {
         let headerTitle: NSAttributedString
         var windows: [WindowCard] = []
         var showPeakStrip: Bool = false
+        var subtitle = ""
         var todayText: String? = nil
         var statusLine: NSAttributedString? = nil
     }
@@ -31,6 +32,32 @@ final class UsagePopoverModel: ObservableObject {
         didSet { speedRows = speed.rows }
     }
     @Published private(set) var speedRows: [CodexSpeed.Snapshot.Row] = []
+    private static let creditsKey = "dailyBalance.flow.credits"
+    let hasFlow = FileManager.default.isExecutableFile(atPath: FlowCredits.cli.path)
+    var quotaProviders: [Provider] {
+        ["antigravity", "codex", "claude"].compactMap { id in providers.first { $0.id == id } }
+    }
+    var hasBalances: Bool { hasFlow || report.contains { $0.id == "colab" } }
+    @Published private(set) var flowBalance = UserDefaults.standard.object(forKey: UsagePopoverModel.creditsKey) as? Int
+    @Published private(set) var flowLoading = false
+    @Published private(set) var flowFailed = DailyBalance.flow.failed(at: Date())
+
+    func refreshFlow(force: Bool = false) {
+        guard !flowLoading, hasFlow,
+              DailyBalance.flow.begin(at: Date(), manual: force, hasBalance: flowBalance != nil) else { return }
+        flowLoading = true
+        Task {
+            let result = await Task.detached(priority: .utility) { FlowCredits.read() }.value
+            if let result {
+                UserDefaults.standard.set(result, forKey: Self.creditsKey)
+                DailyBalance.flow.succeeded(at: Date())
+                flowBalance = result
+            }
+            flowFailed = result == nil
+            flowLoading = false
+        }
+    }
+
     @Published var speedCollapsible = false
     @Published var speedCollapsed = false
     var userExpandedSpeed = false
@@ -66,6 +93,7 @@ final class UsagePopoverModel: ObservableObject {
                 })
             }.value
             history = result
+            onToggleSpeed?()
             historyScannedAt = Date()
             historyLoading = false
         }
@@ -150,21 +178,26 @@ final class UsagePopoverModel: ObservableObject {
                 name: displayName, plan: headerPlan, stale: p.stale, suffix: headerSuffix, planColor: headerPlanColor
             )
             var section = Provider(id: p.id, headerTitle: title)
+            let multiple = headerSuffix?.components(separatedBy: " · ").first(where: { $0.contains("×") })
+            section.subtitle = [headerPlan, multiple].compactMap { $0 }.joined(separator: " · ")
             let hasAnyData = p.weekly != nil || p.fiveHour != nil || p.balance != nil || p.todayUsage != nil
 
             if let err = p.error, !p.stale, !hasAnyData {
                 section.statusLine = Render.attributed("  \(err)", color: Render.softRed, dim: true)
             } else if hasAnyData {
                 if let w = p.weekly {
-                    let pace = paces?[p.id] ?? TodayStatsScanner.quotaPace(id: p.id, history: snapshots, now: now, resetAt: w.resetAt)
+                    let exhaustion = p.id == "claude" ? (paces?[p.id] ?? TodayStatsScanner.quotaPace(
+                        id: p.id, history: snapshots, now: now, resetAt: w.resetAt))?.exhaustsIn : nil
+                    let pace = p.ok && !p.stale ? WeeklyPace.estimate(
+                        id: p.id, window: w, history: history, snapshots: snapshots, now: now) : nil
                     let spike = TodayStatsScanner.quotaSpike(id: p.id, kind: "weekly", history: snapshots, now: now)
                     section.windows.append(WindowCard(
                         quotaLabel: "Weekly",
                         quotaID: p.id,
                         quotaWindow: w,
                         quotaTodayDelta: resolvedDeltas[p.id],
-                        quotaExhaustsIn: pace?.exhaustsIn,
-                        quotaProjectedAtReset: pace?.projectedAtReset,
+                        quotaExhaustsIn: exhaustion,
+                        weeklyPace: pace,
                         quotaSpikeDelta: spike,
                         quotaStale: p.stale || !p.ok
                     ))
@@ -209,24 +242,44 @@ struct UsagePopoverView: View {
             }.padding(.horizontal, spacing).padding(.top, 14).padding(.bottom, 10)
 
             VStack(alignment: .leading, spacing: 0) {
-                if model.providers.isEmpty {
+                if model.quotaProviders.isEmpty && !model.hasBalances {
                     Text(model.updatedAt == nil ? "Loading…" : "No supported AI tools detected")
                         .foregroundColor(.secondary)
                         .padding(.vertical, 12)
                 }
-                ForEach(model.providers, id: \.id) { provider in
-                    providerSection(provider)
-                }
-                if !model.providers.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Summary").font(.system(size: 13, weight: .semibold))
-                            Spacer()
-                            if model.historyLoading { Text("Updating…").font(.system(size: 10)).foregroundColor(.secondary) }
+                if !model.quotaProviders.isEmpty {
+                    separator
+                    HStack(spacing: 12) {
+                        Color.clear.frame(width: 106, height: 1)
+                        ForEach(["Weekly","5h"], id: \.self) { label in
+                            Text(label).font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        SummaryCharts(history: model.history)
-                    }.padding(.vertical, 12)
+                    }.padding(.vertical, 8)
+                    ForEach(model.quotaProviders, id: \.id) { provider in
+                        providerSection(provider)
+                    }
                 }
+                if model.hasBalances {
+                    HStack(spacing: 14) {
+                        if model.hasFlow {
+                            Button { model.openProvider("flow") } label: {
+                                HStack(spacing: 5) {
+                                    Text("Flow").fontWeight(.medium)
+                                    if model.flowFailed && !model.flowLoading { Text("●").foregroundColor(.orange) }
+                                    Spacer()
+                                    if let credits = model.flowBalance {
+                                        balanceText(credits.formatted(), unit: "credits")
+                                    } else {
+                                        Text("—").foregroundColor(.secondary)
+                                    }
+                                }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                            }.buttonStyle(.plain).help(model.flowLoading ? "正在更新每日余额" : model.flowFailed ? "读取失败，已有数字为上次成功值" : "Google Flow · 每日更新")
+                        }
+                        colabCell
+                    }.padding(.vertical, 7)
+                }
+                if model.hasBalances || model.quotaProviders.isEmpty { separator }
+                SummaryCharts(history: model.history).padding(.vertical, 10)
                 separator
                 speedSection.padding(.top, 9).padding(.bottom, 7)
             }.padding(.horizontal, spacing)
@@ -236,7 +289,7 @@ struct UsagePopoverView: View {
                 Spacer(minLength: 0)
                 Button("Refresh") { model.onRefresh?() }
                     .keyboardShortcut("r", modifiers: .command)
-                    .help("Refresh · auto every 10 min")
+                    .help("Refresh · quotas every 10 min · Flow and Colab daily")
                 Button("Quit") { model.onQuit?() }
                     .keyboardShortcut("q", modifiers: .command)
             }
@@ -247,72 +300,57 @@ struct UsagePopoverView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func providerSection(_ provider: UsagePopoverModel.Provider) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button(action: { model.openProvider(provider.id) }) {
-                if (provider.id == "deepseek" || provider.id == "colab"),
-                   let current = model.report.first(where: { $0.id == provider.id }),
-                   let balance = current.balance {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(provider.id == "colab" ? "Colab" : "DeepSeek").font(.system(size: 13, weight: .semibold))
-                        if current.stale { Text("●").font(.system(size: 9)).foregroundColor(.yellow) }
-                        Spacer()
-                        if provider.id == "deepseek", let spike = model.deepSeekBalanceSpike {
-                            Text("⚠ -¥\(UsageNumbers.wholeText(spike))")
-                                .font(.system(size: 10, weight: .medium)).monospacedDigit()
-                                .foregroundColor(Color(nsColor: Render.softRed))
-                        } else if provider.id == "colab", let spike = model.colabBalanceSpike {
-                            Text("⚠ -\(UsageNumbers.wholeText(spike)) CU")
-                                .font(.system(size: 10, weight: .medium)).monospacedDigit()
-                                .foregroundColor(Color(nsColor: Render.softRed))
-                        }
-                        if provider.id == "colab", let note = current.todayUsage?.costNote, !note.isEmpty {
-                            Text(note)
-                                .font(.system(size: 10)).monospacedDigit().foregroundColor(.secondary)
-                        }
-                        if let today = current.todayUsage {
-                            Text("Today \(Render.formatAmount(today.cost, currency: today.currency))")
-                                .font(.system(size: 10)).monospacedDigit().foregroundColor(.secondary)
-                        }
-                        Text(Render.formatAmount(balance.total, currency: balance.currency))
-                            .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                            .foregroundColor(balance.total < 10 ? .yellow : .primary)
-                    }.frame(height: 20)
-                } else {
-                    NativeAttributedLabel(value: provider.headerTitle)
-                        .frame(height: 20)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(provider.headerTitle.string)
-            .accessibilityHint("Open usage page")
-            .help("Open \(provider.id) usage")
+    private func balanceText(_ amount: String, unit: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(amount).monospacedDigit().fontWeight(.semibold)
+            Text(unit).font(.system(size: 10)).foregroundColor(.secondary)
+        }.accessibilityElement(children: .combine)
+    }
 
-            if !provider.windows.isEmpty {
-                HStack(alignment: .top, spacing: 18) {
-                    ForEach(Array(provider.windows.enumerated()), id: \.offset) { _, window in
-                        QuotaPanelCard(row: window, isPopoverVisible: model.isPopoverVisible).frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder
+    private var colabCell: some View {
+        let id = "colab"
+        if let p = model.report.first(where: { $0.id == id }) {
+            Button { model.openProvider(id) } label: {
+                HStack(spacing: 5) {
+                    Text("Colab").fontWeight(.medium)
+                    if p.stale { Text("●").foregroundColor(.orange) }
+                    Spacer()
+                    if let spike = model.colabBalanceSpike {
+                        Text("⚠ −" + UsageNumbers.wholeText(spike)).foregroundColor(.red).font(.caption)
                     }
-                    if provider.windows.count == 1 { Color.clear.frame(maxWidth: .infinity).frame(height: 1) }
+                    if let balance = p.balance {
+                        balanceText(String(format: "%.2f", balance.total), unit: "CU")
+                    } else { Text("—").foregroundColor(.secondary) }
+                }.frame(maxWidth: .infinity).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(p.error ?? p.todayUsage?.costNote ?? "Colab CU")
+        }
+    }
+
+    private func providerSection(_ provider: UsagePopoverModel.Provider) -> some View {
+        let name = ["antigravity":"Gemini","codex":"Codex+","claude":"Claude"][provider.id] ?? provider.id
+        let tip = [provider.headerTitle.string, provider.todayText, provider.statusLine?.string].compactMap { $0 }.joined(separator: "\n")
+        return HStack(spacing: 12) {
+            Button { model.openProvider(provider.id) } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(name).fontWeight(.semibold)
+                        if model.report.first(where: { $0.id == provider.id })?.stale == true {
+                            Text("●").foregroundColor(.orange)
+                        }
+                    }
+                    Text(provider.statusLine == nil ? provider.subtitle : "暂不可用")
+                        .font(.caption).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                }.frame(width: 106, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(tip)
+            ForEach(["Weekly","5h"], id: \.self) { label in
+                if let row = provider.windows.first(where: { $0.quotaLabel == label }) {
+                    QuotaPanelCard(row: row, isPopoverVisible: model.isPopoverVisible).frame(maxWidth: .infinity)
+                } else {
+                    Text("—").foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if provider.showPeakStrip {
-                PeakPanelRow()
-            }
-            if let todayText = provider.todayText {
-                HStack {
-                    Text("Today").foregroundColor(.secondary)
-                    Spacer()
-                    Text(todayText).monospacedDigit().foregroundColor(.secondary)
-                }.font(.system(size: 12)).frame(minHeight: 18)
-            }
-            if let statusLine = provider.statusLine {
-                NativeAttributedLabel(value: statusLine)
-                    .frame(minHeight: 18)
-            }
-        }
-        .padding(.vertical, 10)
-        .overlay(alignment: .bottom) { separator }
+        }.padding(.vertical, 5).overlay(alignment: .bottom) { separator }
     }
 
     private var speedSection: some View {
@@ -407,7 +445,13 @@ enum ActivityScale {
 private struct SummaryCharts: View {
     let history: UsageHistory?
     @Environment(\.colorScheme) private var colorScheme
-    private let colors: [Color] = [.green, .orange, .blue, .purple]
+    // Bottom to top. Keep the primary provider anchored to the baseline.
+    private let series: [(name: String, color: Color, tokens: KeyPath<UsageHistory.Day, Int>)] = [
+        ("Gemini (blue)", Color(red: 0.29, green: 0.51, blue: 0.93), \.antigravity),
+        ("Codex+ (teal)", Color(red: 0.12, green: 0.68, blue: 0.56), \.codex),
+        ("Claude (orange)", Color(red: 0.93, green: 0.57, blue: 0.32), \.claude),
+        ("Other (gray)", .gray.opacity(0.55), \.deepseek)
+    ]
     private let chartHeight: CGFloat = 95
     private var recent: [UsageHistory.Day] { Array((history?.days ?? []).suffix(7)) }
     private var peak: Int { max(1, recent.map(\.total).max() ?? 0) }
@@ -425,16 +469,17 @@ private struct SummaryCharts: View {
                 HStack { Text("Tokens").fontWeight(.medium); Spacer(); Text("7 days · max \(recent.contains(where: { $0.total > 0 }) ? compact(peak) : "—")").foregroundColor(.secondary) }
                 HStack(alignment: .bottom, spacing: 7) {
                     ForEach(Array(recent.enumerated()), id: \.offset) { _, day in
-                        VStack(spacing: 3) {
-                            VStack(spacing: 0) {
-                                ForEach((0..<4).reversed(), id: \.self) { n in
-                                    let values = [day.codex, day.claude, day.deepseek, day.antigravity]
-                                    colors[n].opacity(0.8).frame(height: chartHeight * CGFloat(max(0, values[n])) / CGFloat(peak))
-                                }
-                            }.frame(maxWidth: .infinity, minHeight: chartHeight, alignment: .bottom)
-                        }
-                        .help("\(dateFormatter.string(from: day.date)): Codex (green) \(day.codex), Claude (orange) \(day.claude), DeepSeek (blue) \(day.deepseek), Antigravity (purple) \(day.antigravity) tokens")
-                        .accessibilityLabel("\(dateFormatter.string(from: day.date)): Codex \(day.codex), Claude \(day.claude), DeepSeek \(day.deepseek), Antigravity \(day.antigravity) tokens")
+                        let breakdown = series.map { "\($0.name) \(day[keyPath: $0.tokens].formatted())" }.joined(separator: "\n")
+                        let description = "\(dateFormatter.string(from: day.date)) · Tokens\n\(breakdown)"
+                        VStack(spacing: 0) {
+                            ForEach(series.indices.reversed(), id: \.self) { n in
+                                let item = series[n]
+                                let count = max(0, day[keyPath: item.tokens])
+                                item.color.frame(height: chartHeight * CGFloat(count) / CGFloat(peak))
+                            }
+                        }.frame(maxWidth: .infinity, minHeight: chartHeight, alignment: .bottom)
+                        .help(description)
+                        .accessibilityLabel(description)
                     }
                 }.font(.system(size: 9))
             }.frame(maxWidth: .infinity)
@@ -484,14 +529,13 @@ private struct QuotaPanelCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(row.quotaLabel).foregroundColor(.secondary).font(.system(size: 12))
-                Spacer(minLength: 4)
-                Text(value).font(.system(size: 16, weight: .semibold)).monospacedDigit()
+            HStack(spacing: 5) {
+                NativeQuotaBar(pct: row.quotaWindow?.validUsedPercent, todayDelta: row.quotaTodayDelta)
+                    .frame(height: 7)
+                Text(value).font(.system(size: 13, weight: .semibold)).monospacedDigit()
                     .foregroundColor(row.quotaWindow?.validUsedPercent.map { Color(nsColor: Render.color(for: $0)) } ?? .secondary)
+                    .frame(width: 40, alignment: .trailing)
             }
-            NativeQuotaBar(pct: row.quotaWindow?.validUsedPercent, todayDelta: row.quotaTodayDelta)
-                .frame(height: 7)
             if isPopoverVisible {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     detailsLabel(at: context.date)
@@ -503,12 +547,24 @@ private struct QuotaPanelCard: View {
     }
 
     private func detailsLabel(at date: Date) -> some View {
-        let details = QuotaMenuRowView.details(
-            window: row.quotaWindow, id: row.quotaID,
-            exhaustsIn: row.quotaExhaustsIn, projectedAtReset: row.quotaProjectedAtReset,
-            spikeDelta: row.quotaSpikeDelta, stale: row.quotaStale, now: date
-        )
-        return NativeAttributedLabel(value: details, wrap: true).frame(minHeight: 15)
+        let details = row.quotaWindow?.resetAt.map { "重置 " + Render.resetClockFormatter.string(from: $0) } ?? ""
+        let seconds = row.quotaWindow?.remainingSeconds(at: date)
+        return HStack(spacing: 3) {
+            if let seconds { Text(Render.durationText(seconds)).foregroundColor(.secondary) }
+            Spacer(minLength: 0)
+            if !row.quotaStale, let remaining = seconds, remaining > 0 {
+                if let t = row.quotaExhaustsIn, TodayStatsScanner.exhaustionWorthy(id: row.quotaID, exhaustsIn: t, reset: remaining) {
+                    Text("早" + Render.durationText(remaining-t)).foregroundColor(.red)
+                } else if let pace = row.weeklyPace, let symbol = pace.symbol {
+                    Image(systemName: symbol).font(.system(size: 11, weight: .bold))
+                        .foregroundColor(pace.change > 0 ? .green : .red)
+                        .accessibilityLabel(pace.help)
+                }
+                if row.quotaID != "claude", let spike = row.quotaSpikeDelta, spike > 0 {
+                    Text("⚠+" + UsageNumbers.wholeText(spike) + "%").foregroundColor(.red)
+                }
+            }
+        }.font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75).frame(minHeight: 13).help((seconds ?? 0) > 0 ? row.weeklyPace?.help ?? details : "")
     }
 }
 
@@ -523,41 +579,5 @@ private struct NativeQuotaBar: NSViewRepresentable {
         view.color = validPct.map(Render.color(for:)) ?? .systemGreen
         view.todayStartPct = validPct.flatMap { p in todayDelta.flatMap { $0.isFinite && $0 >= 0.5 ? max(0, p - $0) : nil } }
         view.setAccessibilityLabel("Quota used \(validPct.map { "\(UsageNumbers.wholeText($0)) percent" } ?? "unavailable")")
-    }
-}
-
-private struct PeakPanelRow: View {
-    private var details: NSAttributedString {
-        let status = DeepSeekPeak.status()
-        return PeakValleyRowView.detailText(peakNow: status.isPeak, untilTransition: status.untilTransition,
-            weekend: DeepSeekPeak.isWeekendBeijing(), holiday: DeepSeekPeak.isChineseHolidayBeijing())
-    }
-    var body: some View {
-        HStack(spacing: 8) {
-            NativeAttributedLabel(value: details).frame(height: 18)
-            NativePeakStrip().frame(width: 100, height: 12)
-        }
-    }
-}
-
-private struct NativePeakStrip: NSViewRepresentable {
-    func makeNSView(context: Context) -> PeakValleyStripView { PeakValleyStripView() }
-    func updateNSView(_ view: PeakValleyStripView, context: Context) { view.isPeak = DeepSeekPeak.status().isPeak }
-}
-
-private struct NativeAttributedLabel: NSViewRepresentable {
-    let value: NSAttributedString
-    var wrap = false
-    func makeNSView(context: Context) -> NSTextField {
-        let label = NSTextField(labelWithString: "")
-        label.isSelectable = false
-        label.drawsBackground = false
-        return label
-    }
-    func updateNSView(_ label: NSTextField, context: Context) {
-        label.attributedStringValue = value
-        label.usesSingleLineMode = !wrap
-        label.maximumNumberOfLines = wrap ? 0 : 1
-        label.lineBreakMode = wrap ? .byWordWrapping : .byTruncatingTail
     }
 }

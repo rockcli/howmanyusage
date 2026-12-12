@@ -4,6 +4,17 @@ import Testing
 
 @MainActor
 struct UsagePopoverTests {
+    @Test func scheduledRefreshIgnoresSuccessCacheButRespectsBackoff() {
+        let now = Date()
+        #expect(RefreshSchedule.data == 600)
+        for jitter in [0.001, 1, 5, 60] {
+            let next = now.addingTimeInterval(jitter)
+            #expect(!RefreshSchedule.shouldSkip(next: next, now: now, force: false, lastSucceeded: true, scheduled: true))
+            #expect(RefreshSchedule.shouldSkip(next: next, now: now, force: false, lastSucceeded: false, scheduled: true))
+            #expect(RefreshSchedule.shouldSkip(next: next, now: now, force: false, lastSucceeded: true))
+        }
+    }
+
     @Test func manualRefreshBypassesSuccessfulCacheButRespectsFailureBackoff() {
         let now = Date()
         let future = now.addingTimeInterval(60)

@@ -3,8 +3,10 @@ import SwiftUI
 
 enum RefreshSchedule {
     static let data: TimeInterval = 600
-    static func shouldSkip(next: Date, now: Date, force: Bool, lastSucceeded: Bool) -> Bool {
-        now < next && !(force && lastSucceeded)
+    static func shouldSkip(next: Date, now: Date, force: Bool, lastSucceeded: Bool, scheduled: Bool = false) -> Bool {
+        // Timer ticks already enforce the cadence. A slightly late previous tick
+        // must not suppress this one, but provider backoff still takes priority.
+        now < next && !(lastSucceeded && (force || scheduled))
     }
 }
 
@@ -70,10 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: RefreshSchedule.data, repeats: true) { [weak self] _ in
             Task {
                 guard let self else { return }
-                await self.refresh(includeLocalScans: self.popover.isShown)
+                await self.refresh(scheduled: true, includeLocalScans: self.popover.isShown)
             }
         }
-        timer?.tolerance = 60
+        timer?.tolerance = 5
         Task {
             let (providers, serverUsage) = await StateStore.readInBackground {
                 (StateStore.loadProviderCache(), StateStore.loadCodexServerUsage())
@@ -294,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "claude": "https://claude.ai/settings/usage",
             "antigravity": "https://antigravity.google/docs",
             "deepseek": "https://platform.deepseek.com/usage",
+            "flow": "https://flow.google.com/?pli=1",
             "colab": "https://colab.research.google.com/signup",
         ]
         guard let url = pages[id], let u = URL(string: url) else { return }
@@ -302,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Refresh
 
-    private func refresh(force: Bool = false, includeLocalScans: Bool = false) async {
+    private func refresh(force: Bool = false, scheduled: Bool = false, includeLocalScans: Bool = false) async {
         guard !terminating, !loadingInitialState else { return }
         if popover.isShown {
             Task { await sampleSpeed(force: force) }
@@ -313,10 +316,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         defer { refreshing = false }
 
         let startedAt = Date()
-        let skip = Set(nextFetchAt.filter { id, next in
-            RefreshSchedule.shouldSkip(next: next, now: startedAt, force: force, lastSucceeded: successfulProviderIDs.contains(id))
+        popoverModel.refreshFlow(force: force)
+        var skip = Set(nextFetchAt.filter { id, next in
+            RefreshSchedule.shouldSkip(next: next, now: startedAt, force: force,
+                                       lastSucceeded: successfulProviderIDs.contains(id), scheduled: scheduled)
         }.keys)
         let installed = ProviderDetection.installedProviders()
+        if installed.contains("colab"), !skip.contains("colab"),
+           !DailyBalance.colab.begin(at: startedAt, manual: force, hasBalance: lastData["colab"]?.balance != nil) {
+            skip.insert("colab")
+            if DailyBalance.colab.current(at: startedAt) { successfulProviderIDs.insert("colab") }
+        }
         let result = await Providers.fetchAll(only: installed, skip: skip, includeLocalUsage: includeLocalScans)
         guard !terminating else { return }
         let history = await StateStore.readInBackground { StateStore.history() }
@@ -375,6 +385,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 ) { _ in
                     continuation.resume()
                 }
+            }
+            // The commit callback reports a reset dot, not a successful write.
+            if let total = inputs.providerCaches.first(where: { $0.id == "colab" })?.balance?.total {
+                let persisted = await StateStore.readInBackground { StateStore.loadProviderCache()["colab"]?.balance?.total }
+                if persisted == total { DailyBalance.colab.succeeded(at: now) }
             }
         }
         guard !terminating else { return }
@@ -512,7 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return calendar
     }()
 
-    private nonisolated static func cstDayKey(for date: Date) -> String {
+    nonisolated static func cstDayKey(for date: Date) -> String {
         let dateParts = cstCalendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", dateParts.year ?? 0, dateParts.month ?? 0, dateParts.day ?? 0)
     }
